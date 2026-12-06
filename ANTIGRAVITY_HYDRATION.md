@@ -1,0 +1,99 @@
+# Antigravity Context Hydration — `md-math-to-kobo`
+
+> **Purpose:** Read this file first in any new Antigravity session when debugging, extending, or upgrading this project. It captures the exact architecture, toolchain versions, non-obvious Pandoc/Typst invariants, past bug fixes, and verification procedures so you do not have to rediscover them.
+
+---
+
+## 1. Project Identity & Environment
+
+- **Workspace:** `<repo-root>` (the root directory of this cloned repository)
+- **OS / Shell:** Windows 11, Windows PowerShell 5.1 (`powershell.exe`, not `pwsh`; avoid `&&`/`||` command chaining and POSIX utilities/flags).
+- **Verified Toolchain:**
+  - `pandoc 3.14` (`C:\Program Files\Pandoc\pandoc.exe`, installed/upgraded via `winget` ID `JohnMacFarlane.Pandoc`)
+  - `typst 0.15.1` (installed via `winget` ID `Typst.Typst`)
+- **Primary User Workflow:** Converting math-dense Obsidian Markdown study notes (e.g., control theory / biomolecular systems chapters with LaTeX math, multi-column tables, blockquotes, and Python code) into PDFs tailored for a **7-inch monochrome Kobo Libra B&W e-reader** via Windows File Explorer's right-click **Send to → Convert to Kobo PDF**.
+- **Output Location Invariant:** PDFs are always written to the **same directory** as the source `.md` file (`<sourceDir>\<baseName>.pdf`).
+
+---
+
+## 2. File Map
+
+| File | Role |
+| :--- | :--- |
+| `.gitignore` | Ignores generated PDFs (keeping `sample-test.pdf` as a smoke-test artifact), temporary `.tmp.typ`/`debug.typ` dumps, and PNGs. |
+| `kobo-libra.typ` | Typst header passed via `--include-in-header`. Overrides Pandoc's `conf(...)` and sets Kobo geometry (`107.0mm × 142.2mm`, `5.5mm` margins), monochrome `#000000` on `#ffffff` styling, auto-scaling display math, multi-page breakable tables, and wrapped monochrome code blocks. |
+| `convert-to-kobo.ps1` | Multi-file converter. Refreshes Machine+User `PATH` from registry, sets UTF-8 console encoding, `Push-Location`s to each source file's folder, invokes `pandoc "<in>.md" -o "<out>.pdf" --pdf-engine=typst --include-in-header="<abs>\kobo-libra.typ"`, exits silently (`0`) on success, or formats clean Pandoc/Typst errors and pauses (`Read-Host`) on failure (`1`). |
+| `convert-to-kobo.bat` | Thin `cmd.exe` wrapper (`chcp 65001 >nul` + `powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0convert-to-kobo.ps1" %*`) targeted by the Windows `SendTo` shortcut. |
+| `install-sendto-shortcut.ps1` | Portable installer/uninstaller creating `%APPDATA%\Microsoft\Windows\SendTo\<ShortcutName>.lnk` pointing to `convert-to-kobo.bat` via `$PSScriptRoot`. |
+| `run-diagnostics.ps1` | 8-check automated regression & diagnostic suite (tool versions, files, `SendTo` `.lnk` target, math-symbol matrix, `sample-test.md`, `tests/chapter1-benchmark.md`, optional `-ExtraFiles`, exact `107.0mm × 142.2mm` PDF `/MediaBox` audit on every page, 0 warnings check, missing-file error path). |
+| `sample-test.md` | Minimal smoke-test fixture (headings, prose, `$E = mc^2$`, aligned math, integrals, matrix, Greek, 4-col table, long code line with unbroken URL). |
+| `tests/chapter1-benchmark.md` | Real-world 50-page stress-test fixture (wide equations, dual 4×4 matrices, 6-column tables both standalone and inside blockquotes, Python code blocks, Unicode superscripts). |
+| `README.md` | User-facing project documentation, SendTo shortcut creation guide, CLI help reference, and troubleshooting. |
+| `%APPDATA%\Microsoft\Windows\SendTo\Convert to Kobo PDF.lnk` | Windows SendTo shortcut targeting `<repo-root>\convert-to-kobo.bat`. |
+
+---
+
+## 3. Critical Architectural Invariants & Past Bugs (Do NOT Regress)
+
+### Invariant A: `kobo-libra.typ` MUST override Pandoc's `conf(...)`
+- In Pandoc's built-in Typst template (`pandoc -D typst`), `$header-includes$` is inserted **after** `$template.typst()$` defines `#let conf(...)` and **before** `#show: doc => conf(..., doc)` is invoked.
+- If `kobo-libra.typ` only contained top-level `#set page(...)` / `#set text(...)`, Pandoc's `conf(...)` would immediately overwrite them back to US-Letter (`8.5in × 11in`, `1.25in` margins, `11pt`).
+- Furthermore, Pandoc's default `conf(...)` unconditionally emits `block(below: 1em, width: 100%)[...]` even when no YAML frontmatter exists; putting `set page(...)` inside `doc` *after* that block triggers a blank US-Letter Page 1!
+- **Solution in place:** `kobo-libra.typ` redefines `#let conf(..., ..rest, doc)` directly, applies `_kobo-apply-styles` first, and only renders a header block when `title`, `authors`, `date`, or `abstract` is non-empty.
+- **If Pandoc is upgraded in the future:** Run `pandoc -D typst` and verify `$header-includes$` still sits between `$template.typst()$` and `#show: doc => conf(...)`.
+
+### Invariant B: Pandoc ↔ Typst 0.15+ Math Symbol Compatibility
+- **Past Bug:** Pandoc 3.9 emitted legacy Typst symbol names (`sect`, `minus.circle`, `times.circle`, `dot.circle`) that Typst 0.15 (Codex v0.3.0) removed in favor of `inter`, `minus.o`, `times.o`, `dot.o`. This caused `error: unknown variable: sect` on `\cap`.
+- **Solution in place:** Upgraded Pandoc to **3.14** and added the `Math symbol & wide-equation matrix` check in `run-diagnostics.ps1`.
+- **If a future Typst upgrade breaks a symbol again:** Run `.\run-diagnostics.ps1` first; either upgrade Pandoc (`winget upgrade --exact --id JohnMacFarlane.Pandoc`) or, if upstream Pandoc hasn't caught up yet, add a targeted `#let` compatibility alias in `kobo-libra.typ` or a Pandoc Lua filter.
+
+### Invariant C: Wide Display Equations Auto-Scale on Narrow `96mm` Width
+- **Past Bug:** On `chapter1-benchmark.md` (pages 14 and 16), wide display equations (e.g., dual 4×4 Hankel/Stieltjes matrices and 3-step derivation chains) clipped off both left and right page margins.
+- **Solution in place:** `show math.equation.where(block: true): it => layout(bounds => ...)` measures `it`; when `sz.width > bounds.width`, it wraps `it` in `scale(x: ratio, y: ratio, reflow: true, it)` (with `breakable: false`); when `sz.width <= bounds.width`, it keeps `10pt` native size and `breakable: true`.
+
+### Invariant D: Multi-Page Tables Inside Pandoc `#figure(..., kind: table)`
+- **Past Bug:** Pandoc wraps every Markdown table in `#figure(align(center)[#table(..., table.header(...))], kind: table)`. Typst `figure` defaults to `breakable: false`, causing the 6-row Model Fidelity table in `chapter1-benchmark.md` to crush its bottom rows on top of one another at the bottom of a single page.
+- **Solution in place:** `show figure.where(kind: table): set block(breakable: true)` + `set table.cell(breakable: false)` + compact `7.8pt` font and `(x: 2.8pt, y: 3pt)` inset. Tables now break cleanly between rows across pages and automatically repeat their header row (`table.header(...)`).
+
+### Invariant E: Zero Font Warnings & Clean Monochrome E-Ink
+- Only reference installed/bundled fonts (`New Computer Modern`, `New Computer Modern Math`, `Libertinus Serif`, `Georgia`, `Cambria Math`, `DejaVu Sans Mono`, `Consolas`, `Courier New`). Do **not** include uninstalled fonts (such as `STIX Two Text` / `STIX Two Math`) in font fallback tuples, because Typst 0.15 emits `warning: unknown font family` for every missing name.
+- Keep `set raw(theme: none)` and `#000000` / `#ffffff` everywhere so B&W E-Ink displays render crisp black ink without low-contrast gray dithering.
+
+### Invariant F: Windows Sandbox & PowerShell 5.1 Gotchas
+- In Antigravity's Windows sandbox, executing `pandoc`, `typst`, `winget`, `git`, `gh`, or accessing `%APPDATA%\Microsoft\Windows\SendTo` requires `BypassSandbox: true` (always keep those commands isolated from pure workspace reads).
+- Always keep `$ErrorActionPreference = 'Continue'` around native `pandoc` calls in PowerShell 5.1 (`2>&1`), extract clean text from `ErrorRecord.Exception.Message` objects, and check exit codes via `$LASTEXITCODE`.
+- Use `chcp 65001 >nul` in `.bat` + UTF-8 `OutputEncoding` in `.ps1` so Typst's Unicode box-drawing diagnostics don't turn into CP437 mojibake (`ΓöîΓöÇ`).
+
+---
+
+## 4. Standard Debugging & Verification Workflow (For Future Sessions)
+
+Run these commands from `<repo-root>`:
+
+1. **Run the full regression suite first:**
+   ```powershell
+   powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\run-diagnostics.ps1"
+   ```
+2. **Test a user-reported failing Markdown file via `-ExtraFiles`:**
+   ```powershell
+   powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\run-diagnostics.ps1" -ExtraFiles "<path-to-file.md>"
+   ```
+3. **Inspect intermediate Typst source when debugging a Pandoc/Typst compilation error:**
+   ```powershell
+   pandoc "<input>.md" -s -t typst "--include-in-header=.\kobo-libra.typ" -o "<scratch>\debug.typ"
+   ```
+4. **Visually inspect specific rendered pages (NEVER rely solely on exit code 0 for layout changes):**
+   ```powershell
+   typst compile --pages 1,14,16,32,33 --ppi 150 "<scratch>\debug.typ" "<scratch>\page-{p}.png"
+   ```
+   Then view the generated PNGs with `read_file` to verify margins, equation scaling, table breaks, and code wrapping.
+5. **Re-run `run-diagnostics.ps1` after every edit** and confirm `ALL N DIAGNOSTIC CHECKS PASSED` with `0 warnings`.
+
+---
+
+## 5. Natural Extension Points (Ideas for Future Upgrades)
+
+- **Obsidian Compatibility Lua Filter (`filters/obsidian.lua`):** Convert Obsidian callouts (`> [!note]`, `> [!theorem]`), `![[image.png]]` wikilink embeds, `==highlights==`, and `%%comments%%` cleanly before Typst rendering.
+- **Optional Frontmatter / Profile Toggles:** Support YAML metadata or CLI flags for font size (`9pt`/`10pt`/`11pt`), optional table of contents (`toc: true`), running chapter header/page numbers, or landscape mode for ultra-wide tables.
+- **Additional E-Reader Presets:** Separate `.typ` presets (e.g., `kobo-sage.typ`, `kobo-clara.typ`) selectable via separate `SendTo` shortcuts created with `install-sendto-shortcut.ps1`.
+- **Automated Visual Overflow Audit:** Add a Typst `query`/`metadata` layout audit in `run-diagnostics.ps1` that programmatically asserts no `block`, `table`, or `raw` bounding box exceeds `96.0mm`.

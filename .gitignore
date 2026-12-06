@@ -1,0 +1,13 @@
+# Generated PDFs (keep sample-test.pdf as a small preview artifact)
+*.pdf
+!sample-test.pdf
+
+# Temporary / debug Typst dumps and rendered page PNGs
+*.tmp.typ
+debug.typ
+*.png
+
+# OS & editor junk
+Thumbs.db
+Desktop.ini
+.DS_Store
