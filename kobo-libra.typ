@@ -1,6 +1,6 @@
 // Kobo Libra B&W (7-inch monochrome e-reader) Typst header template for Pandoc.
 // Intended to be passed via:
-//   pandoc "<input>.md" -o "<output>.pdf" --pdf-engine=typst --include-in-header="<path>\kobo-libra.typ"
+//   pandoc "<input>.md" -o "<output>.pdf" --pdf-engine=typst --include-in-header="<path>/kobo-libra.typ"
 //
 // Display geometry: 107.0mm x 142.2mm with 5.5mm margins on all four sides
 // (printable area: 96.0mm x 131.2mm).
@@ -25,7 +25,7 @@
 
   // 2. Crisp monochrome typography: 10pt pure black ink on pure white
   set text(
-    font: ("New Computer Modern", "Libertinus Serif", "Georgia"),
+    font: ("New Computer Modern", "Libertinus Serif"),
     size: 10pt,
     fill: rgb("#000000"),
     lang: lang,
@@ -43,7 +43,7 @@
 
   // 3. Clean mathematical typography (auto-scale oversized display equations to fit printable width)
   show math.equation: set text(
-    font: ("New Computer Modern Math", "Cambria Math"),
+    font: ("New Computer Modern Math",),
     fill: rgb("#000000"),
   )
   show math.equation.where(block: true): it => layout(bounds => {
@@ -108,7 +108,7 @@
   // 7. Code (inline and fenced blocks): monochrome, wrapped cleanly within 96mm
   set raw(theme: none)
   show raw: set text(
-    font: ("DejaVu Sans Mono", "Consolas", "Courier New"),
+    font: ("DejaVu Sans Mono",),
     fill: rgb("#000000"),
   )
   show raw.where(block: false): set text(size: 8.5pt)

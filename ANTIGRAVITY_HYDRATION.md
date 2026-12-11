@@ -7,12 +7,14 @@
 ## 1. Project Identity & Environment
 
 - **Workspace:** `<repo-root>` (the root directory of this cloned repository)
-- **OS / Shell:** Windows 11, Windows PowerShell 5.1 (`powershell.exe`, not `pwsh`; avoid `&&`/`||` command chaining and POSIX utilities/flags).
+- **Supported Platforms:**
+  - **Linux (KDE Plasma 6 / Dolphin & CLI):** Bash (`convert-to-kobo.sh`, `install-linux.sh`, `run-diagnostics.sh`) + `python3` for PDF `/MediaBox` audit + `notify-send` / `kdialog` (`zenity` fallback) for `--gui` feedback.
+  - **Windows 11:** Windows PowerShell 5.1 (`powershell.exe`, not `pwsh`; avoid `&&`/`||` command chaining and POSIX utilities/flags).
 - **Verified Toolchain:**
-  - `pandoc 3.14` (`C:\Program Files\Pandoc\pandoc.exe`, installed/upgraded via `winget` ID `JohnMacFarlane.Pandoc`)
-  - `typst 0.15.1` (installed via `winget` ID `Typst.Typst`)
-- **Primary User Workflow:** Converting math-dense Obsidian Markdown study notes (e.g., control theory / biomolecular systems chapters with LaTeX math, multi-column tables, blockquotes, and Python code) into PDFs tailored for a **7-inch monochrome Kobo Libra B&W e-reader** via Windows File Explorer's right-click **Send to → Convert to Kobo PDF**.
-- **Output Location Invariant:** PDFs are always written to the **same directory** as the source `.md` file (`<sourceDir>\<baseName>.pdf`).
+  - `pandoc 3.14` (Linux: `~/.local/bin/pandoc` installed by `./install-linux.sh`; Windows: `C:\Program Files\Pandoc\pandoc.exe` via `winget` ID `JohnMacFarlane.Pandoc`)
+  - `typst 0.15.1` (Linux: `~/.local/bin/typst` installed by `./install-linux.sh`; Windows: via `winget` ID `Typst.Typst`)
+- **Primary User Workflow:** Converting math-dense Obsidian Markdown study notes (e.g., control theory / biomolecular systems chapters with LaTeX math, multi-column tables, blockquotes, and Python code) into PDFs tailored for a **7-inch monochrome Kobo Libra B&W e-reader** via **KDE Dolphin right-click → Convert to Kobo PDF**, `convert-to-kobo` CLI, or Windows File Explorer **Send to → Convert to Kobo PDF**.
+- **Output Location Invariant:** PDFs are always written to the **same directory** as the source `.md` file (`<sourceDir>/<baseName>.pdf`).
 
 ---
 
@@ -22,13 +24,18 @@
 | :--- | :--- |
 | `.gitignore` | Ignores generated PDFs (keeping `sample-test.pdf` as a smoke-test artifact), temporary `.tmp.typ`/`debug.typ` dumps, and PNGs. |
 | `kobo-libra.typ` | Typst header passed via `--include-in-header`. Overrides Pandoc's `conf(...)` and sets Kobo geometry (`107.0mm × 142.2mm`, `5.5mm` margins), monochrome `#000000` on `#ffffff` styling, auto-scaling display math, multi-page breakable tables, and wrapped monochrome code blocks. |
-| `convert-to-kobo.ps1` | Multi-file converter. Refreshes Machine+User `PATH` from registry, sets UTF-8 console encoding, `Push-Location`s to each source file's folder, invokes `pandoc "<in>.md" -o "<out>.pdf" --pdf-engine=typst --include-in-header="<abs>\kobo-libra.typ"`, exits silently (`0`) on success, or formats clean Pandoc/Typst errors and pauses (`Read-Host`) on failure (`1`). |
-| `convert-to-kobo.bat` | Thin `cmd.exe` wrapper (`chcp 65001 >nul` + `powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0convert-to-kobo.ps1" %*`) targeted by the Windows `SendTo` shortcut. |
-| `install-sendto-shortcut.ps1` | Portable installer/uninstaller creating `%APPDATA%\Microsoft\Windows\SendTo\<ShortcutName>.lnk` pointing to `convert-to-kobo.bat` via `$PSScriptRoot`. |
-| `run-diagnostics.ps1` | 8-check automated regression & diagnostic suite (tool versions, files, `SendTo` `.lnk` target, math-symbol matrix, `sample-test.md`, `tests/chapter1-benchmark.md`, optional `-ExtraFiles`, exact `107.0mm × 142.2mm` PDF `/MediaBox` audit on every page, 0 warnings check, missing-file error path). |
+| `convert-to-kobo.sh` | Linux multi-file Bash converter. Resolves real script dir via `readlink -f`, prepends `~/.local/bin` to `PATH`, runs Pandoc from each source file's directory, exits silently (`0`) in CLI mode, or emits `notify-send` / `kdialog` (`zenity` fallback) feedback in `--gui` mode. |
+| `install-linux.sh` | Linux user-local installer/uninstaller. Downloads Pandoc `3.14` and Typst `0.15.1` (`x86_64`/`aarch64`) into `~/.local/bin`, creates `~/.local/bin/convert-to-kobo` symlink, and installs `~/.local/share/kio/servicemenus/convert-to-kobo.desktop`. |
+| `run-diagnostics.sh` | Linux automated regression & diagnostic suite (tool versions, executable files, CLI symlink, Dolphin Service Menu target, math-symbol matrix, `sample-test.md`, `tests/chapter1-benchmark.md`, optional extra files, exact `107.0mm × 142.2mm` `/MediaBox` audit via `python3`, 0 warnings check, missing-file error path). |
+| `convert-to-kobo.ps1` | Windows multi-file converter. Refreshes Machine+User `PATH` from registry, sets UTF-8 console encoding, `Push-Location`s to each source file's folder, invokes `pandoc "<in>.md" -o "<out>.pdf" --pdf-engine=typst --include-in-header="<abs>\kobo-libra.typ"`, exits silently (`0`) on success, or formats clean Pandoc/Typst errors and pauses (`Read-Host`) on failure (`1`). |
+| `convert-to-kobo.bat` | Thin Windows `cmd.exe` wrapper (`chcp 65001 >nul` + `powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0convert-to-kobo.ps1" %*`) targeted by the Windows `SendTo` shortcut. |
+| `install-sendto-shortcut.ps1` | Portable Windows installer/uninstaller creating `%APPDATA%\Microsoft\Windows\SendTo\<ShortcutName>.lnk` pointing to `convert-to-kobo.bat` via `$PSScriptRoot`. |
+| `run-diagnostics.ps1` | Windows 8-check automated regression & diagnostic suite (tool versions, files, `SendTo` `.lnk` target, math-symbol matrix, `sample-test.md`, `tests/chapter1-benchmark.md`, optional `-ExtraFiles`, exact `107.0mm × 142.2mm` PDF `/MediaBox` audit on every page, 0 warnings check, missing-file error path). |
 | `sample-test.md` | Minimal smoke-test fixture (headings, prose, `$E = mc^2$`, aligned math, integrals, matrix, Greek, 4-col table, long code line with unbroken URL). |
 | `tests/chapter1-benchmark.md` | Real-world 50-page stress-test fixture (wide equations, dual 4×4 matrices, 6-column tables both standalone and inside blockquotes, Python code blocks, Unicode superscripts). |
-| `README.md` | User-facing project documentation, SendTo shortcut creation guide, CLI help reference, and troubleshooting. |
+| `README.md` | User-facing project documentation, Quick Start (Linux & Windows), CLI help reference, and troubleshooting. |
+| `~/.local/bin/convert-to-kobo` | Linux CLI symlink targeting `<repo-root>/convert-to-kobo.sh`. |
+| `~/.local/share/kio/servicemenus/convert-to-kobo.desktop` | KDE Plasma 6 Dolphin Service Menu (`chmod 755`) invoking `<repo-root>/convert-to-kobo.sh --gui %F`. |
 | `%APPDATA%\Microsoft\Windows\SendTo\Convert to Kobo PDF.lnk` | Windows SendTo shortcut targeting `<repo-root>\convert-to-kobo.bat`. |
 
 ---
@@ -56,10 +63,16 @@
 - **Solution in place:** `show figure.where(kind: table): set block(breakable: true)` + `set table.cell(breakable: false)` + compact `7.8pt` font and `(x: 2.8pt, y: 3pt)` inset. Tables now break cleanly between rows across pages and automatically repeat their header row (`table.header(...)`).
 
 ### Invariant E: Zero Font Warnings & Clean Monochrome E-Ink
-- Only reference installed/bundled fonts (`New Computer Modern`, `New Computer Modern Math`, `Libertinus Serif`, `Georgia`, `Cambria Math`, `DejaVu Sans Mono`, `Consolas`, `Courier New`). Do **not** include uninstalled fonts (such as `STIX Two Text` / `STIX Two Math`) in font fallback tuples, because Typst 0.15 emits `warning: unknown font family` for every missing name.
+- Only reference fonts bundled inside Typst 0.15+ across all platforms (`New Computer Modern`, `New Computer Modern Math`, `Libertinus Serif`, `DejaVu Sans Mono`, verified via `typst fonts --ignore-system-fonts`). Do **not** include OS-specific fonts (such as `Georgia`, `Cambria Math`, `Consolas`, `Courier New`, or `STIX Two Text`) in font fallback tuples, because Typst 0.15 emits `warning: unknown font family` for every missing name on systems that lack them.
 - Keep `set raw(theme: none)` and `#000000` / `#ffffff` everywhere so B&W E-Ink displays render crisp black ink without low-contrast gray dithering.
 
-### Invariant F: Windows Sandbox & PowerShell 5.1 Gotchas
+### Invariant F: Linux Symlink, GUI PATH & Dolphin Service Menu Gotchas
+- `convert-to-kobo.sh` is invoked via the `~/.local/bin/convert-to-kobo` symlink, so it **must** resolve `SCRIPT_DIR` via `readlink -f "${BASH_SOURCE[0]}"` (never `dirname "$0"`), or `kobo-libra.typ` will not be found.
+- KDE Dolphin Service Menu launches often do not source `.bashrc`/`.zshrc`, so `convert-to-kobo.sh` and `run-diagnostics.sh` explicitly prepend `~/.local/bin` to `PATH`.
+- Keep GUI feedback (`notify-send` / `kdialog`) strictly behind `--gui` (used in `convert-to-kobo.desktop` `Exec=... --gui %F`) so CLI and diagnostic runs remain scriptable and quiet on exit `0`.
+- Keep `chmod 755` on `~/.local/share/kio/servicemenus/convert-to-kobo.desktop` so KDE KIO treats the desktop entry as executable/trusted.
+
+### Invariant G: Windows Sandbox & PowerShell 5.1 Gotchas
 - In Antigravity's Windows sandbox, executing `pandoc`, `typst`, `winget`, `git`, `gh`, or accessing `%APPDATA%\Microsoft\Windows\SendTo` requires `BypassSandbox: true` (always keep those commands isolated from pure workspace reads).
 - Always keep `$ErrorActionPreference = 'Continue'` around native `pandoc` calls in PowerShell 5.1 (`2>&1`), extract clean text from `ErrorRecord.Exception.Message` objects, and check exit codes via `$LASTEXITCODE`.
 - Use `chcp 65001 >nul` in `.bat` + UTF-8 `OutputEncoding` in `.ps1` so Typst's Unicode box-drawing diagnostics don't turn into CP437 mojibake (`ΓöîΓöÇ`).
@@ -70,6 +83,26 @@
 
 Run these commands from `<repo-root>`:
 
+**Linux:**
+1. **Run the full regression suite first:**
+   ```bash
+   ./run-diagnostics.sh
+   ```
+2. **Test a user-reported failing Markdown file:**
+   ```bash
+   ./run-diagnostics.sh "/path/to/file.md"
+   ```
+3. **Inspect intermediate Typst source when debugging a Pandoc/Typst compilation error:**
+   ```bash
+   pandoc "<input>.md" -s -t typst "--include-in-header=./kobo-libra.typ" -o "<scratch>/debug.typ"
+   ```
+4. **Visually inspect specific rendered pages (NEVER rely solely on exit code 0 for layout changes):**
+   ```bash
+   typst compile --pages 1,14,16,32,33 --ppi 150 "<scratch>/debug.typ" "<scratch>/page-{p}.png"
+   ```
+   Then view the generated PNGs with `read_file` to verify margins, equation scaling, table breaks, and code wrapping.
+
+**Windows:**
 1. **Run the full regression suite first:**
    ```powershell
    powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\run-diagnostics.ps1"
@@ -78,16 +111,8 @@ Run these commands from `<repo-root>`:
    ```powershell
    powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\run-diagnostics.ps1" -ExtraFiles "<path-to-file.md>"
    ```
-3. **Inspect intermediate Typst source when debugging a Pandoc/Typst compilation error:**
-   ```powershell
-   pandoc "<input>.md" -s -t typst "--include-in-header=.\kobo-libra.typ" -o "<scratch>\debug.typ"
-   ```
-4. **Visually inspect specific rendered pages (NEVER rely solely on exit code 0 for layout changes):**
-   ```powershell
-   typst compile --pages 1,14,16,32,33 --ppi 150 "<scratch>\debug.typ" "<scratch>\page-{p}.png"
-   ```
-   Then view the generated PNGs with `read_file` to verify margins, equation scaling, table breaks, and code wrapping.
-5. **Re-run `run-diagnostics.ps1` after every edit** and confirm `ALL N DIAGNOSTIC CHECKS PASSED` with `0 warnings`.
+3. **Inspect intermediate Typst source & render pages:** Same `pandoc ... -s -t typst` and `typst compile --pages ... --ppi 150` commands as above.
+4. **Re-run `run-diagnostics.ps1` / `run-diagnostics.sh` after every edit** and confirm `ALL N DIAGNOSTIC CHECKS PASSED` with `0 warnings`.
 
 ---
 
