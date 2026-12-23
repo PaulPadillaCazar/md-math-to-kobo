@@ -636,12 +636,14 @@ def prepare_tex_for_pandoc(
     def _clean_math_span(match: re.Match[str]) -> str:
         seg = match.group(0)
         seg = RM_BRACE_RE.sub(r"\\mathrm{", seg)
-        # Iterate twice in case of shallow nesting like {\bf {\rm x}}
+        # Iterate twice in case of shallow nesting like {\bf {\rm x}}.
+        # Keep outer braces so constructs like \dot{\bf x}, \bar{\bf A}, \nabla_{\bf M}
+        # stay valid LaTeX (\dot{{\mathbf{x}}}, \bar{{\mathbf{A}}}, \nabla_{{\mathbf{M}}}).
         for _ in range(2):
-            seg = LEGACY_BF_RE.sub(r"\\mathbf{\1}", seg)
-            seg = LEGACY_RM_RE.sub(r"\\mathrm{\1}", seg)
-            seg = LEGACY_IT_RE.sub(r"\\mathit{\1}", seg)
-            seg = LEGACY_CAL_RE.sub(r"\\mathcal{\1}", seg)
+            seg = LEGACY_BF_RE.sub(r"{\\mathbf{\1}}", seg)
+            seg = LEGACY_RM_RE.sub(r"{\\mathrm{\1}}", seg)
+            seg = LEGACY_IT_RE.sub(r"{\\mathit{\1}}", seg)
+            seg = LEGACY_CAL_RE.sub(r"{\\mathcal{\1}}", seg)
         if seg.startswith("\\begin{equation"):
             seg = re.sub(r"\\nonumber\b", "", seg)
         return seg
@@ -680,13 +682,14 @@ def compile_markdown_with_pandoc(
 
 def _postprocess_typst_refs(typ_text: str) -> str:
     """Enable equation numbering for LaTeX papers and resolve block/dangling Typst @labels."""
-    # 1. Inject `#set math.equation(numbering: "(1)")` right after `#show: doc => conf(..., doc,)`
+    # 1. Inject `#set math.equation(numbering: "(1)", supplement: none)` right after `#show: doc => conf(..., doc,)`
+    #    so @eq:foo renders cleanly as "(1)" instead of "(Equation (1))".
     conf_end = re.search(r"#show:\s*doc\s*=>\s*conf\([\s\S]*?\n\)\s*\n", typ_text)
     if conf_end:
         insert_pos = conf_end.end()
         typ_text = (
             typ_text[:insert_pos]
-            + '#set math.equation(numbering: "(1)")\n'
+            + '#set math.equation(numbering: "(1)", supplement: none)\n'
             + typ_text[insert_pos:]
         )
 
@@ -750,6 +753,8 @@ def _postprocess_typst_refs(typ_text: str) -> str:
     referenceable_labels = all_defined_labels - set(block_label_map.keys())
 
     # 5. Replace block references and any dangling @label references (not preceded by word char, avoiding emails)
+    # Note: with `supplement: none`, Typst renders `@eq:foo` as bare `1`, so keeping LaTeX's `(@eq:foo)`
+    # produces clean `(1)` citations.
     def replace_ref(match: re.Match[str]) -> str:
         prefix = match.group(1)
         lbl = match.group(2)
@@ -810,7 +815,7 @@ def compile_tex_with_pandoc(
         typ_text = tmp_typ.read_text(encoding="utf-8", errors="ignore")
         typ_text = re.sub(r"~(@[A-Za-z0-9_:\-]+)", r" \1", typ_text)
         typ_text = re.sub(
-            r"\b(Table|Tables|Figure|Figures|Fig\.|Figs\.|Section|Sections|Eq\.|Equation)\s+(@[A-Za-z0-9_:\-]+)",
+            r"\b(Table|Tables|Figure|Figures|Fig\.|Figs\.|Section|Sections)\s+(@[A-Za-z0-9_:\-]+)",
             r"\2",
             typ_text,
         )

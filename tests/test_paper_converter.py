@@ -196,32 +196,47 @@ class TestTexPreprocessing(unittest.TestCase):
             root.write_text(
                 "\\documentclass{article}\n"
                 "\\begin{document}\n"
-                "Vector ${\\bf x} \\in \\mathbb{R}^N$.\n"
+                "Vector ${\\bf x} \\in \\mathbb{R}^N$, $\\dot{\\bf x}$, $\\bar{\\bf A}$, $\\nabla_{\\bf M}$.\n"
                 "\\begin{eqnarray}\n"
-                "{\\bf M}({\\bf x}) \\dot{\\bf x} &=& \\nabla \\Phi {\\rm for } x \\label{eq:dyn}\n"
+                "{\\bf M}({\\bf x}) \\dot{\\bf x} &=& \\nabla_{\\bf M} \\Phi {\\rm for } x \\label{eq:dyn}\n"
                 "\\end{eqnarray}\n"
                 "\\end{document}\n",
                 encoding="utf-8",
             )
             prep, _, _ = pc.prepare_tex_for_pandoc(root, work)
             prep_text = prep.read_text(encoding="utf-8")
-            self.assertIn("\\mathbf{x}", prep_text)
+            self.assertIn("{\\mathbf{x}}", prep_text)
+            self.assertIn("\\dot{\\mathbf{x}}", prep_text)
+            self.assertIn("\\bar{\\mathbf{A}}", prep_text)
+            self.assertIn("\\nabla_{\\mathbf{M}}", prep_text)
             self.assertIn("\\begin{align}", prep_text)
             self.assertIn("&=", prep_text)
             self.assertNotIn("&=&", prep_text)
-            self.assertIn("\\mathrm{for }", prep_text)
+            self.assertIn("{\\mathrm{for }}", prep_text)
+
+            if shutil.which("pandoc"):
+                import subprocess
+
+                res = subprocess.run(
+                    ["pandoc", str(prep), "-f", "latex", "-t", "typst"],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 0)
+                self.assertEqual(res.stderr.strip(), "")
 
         sample_typ = (
             "#show: doc => conf(\n  cols: 1,\n  doc,\n)\n\n"
             "#block[\n#strong[Theorem 1]. Body.\n] <th:main>\n"
             "#figure([img], kind: image) <fig:a>\n"
             "#figure([img2], kind: image) <fig:a>\n"
-            "See Theorem @th:main, @fig:a, and (@eq:missing).\n"
+            "$ a = b $ <eq:dyn>\n"
+            "See Theorem @th:main, @fig:a, (@eq:dyn), and (@eq:missing).\n"
         )
         cleaned = pc._postprocess_typst_refs(sample_typ)
-        self.assertIn('#set math.equation(numbering: "(1)")', cleaned)
+        self.assertIn('#set math.equation(numbering: "(1)", supplement: none)', cleaned)
         self.assertEqual(cleaned.count("<fig:a>"), 1)
-        self.assertIn("See Theorem 1, @fig:a, and ([eq:missing]).", cleaned)
+        self.assertIn("See Theorem 1, @fig:a, (@eq:dyn), and ([eq:missing]).", cleaned)
 
 
 class TestK2pdfoptAndFallback(unittest.TestCase):
