@@ -1,6 +1,6 @@
-# Markdown-to-PDF Converter for Kobo Libra (B&W)
+# Markdown, LaTeX/arXiv & PDF Converter for Kobo Libra (B&W)
 
-A lightweight, manual-trigger Markdown-to-PDF conversion toolkit for **Windows 11** and **Linux (KDE Plasma / Dolphin & CLI)** that turns math-dense technical notes (such as Obsidian study guides) into crisp, high-contrast PDFs tailored for a **7-inch monochrome Kobo Libra e-reader**.
+A lightweight, 100% local/account-free conversion toolkit for **Windows 11** and **Linux (KDE Plasma / Dolphin & CLI)** that turns math-dense Markdown notes, **arXiv/LaTeX journal papers**, and **journal PDFs** into crisp, high-contrast files tailored for a **7-inch monochrome Kobo Libra e-reader** (no API keys or cloud OCR required).
 
 ---
 
@@ -22,9 +22,18 @@ A lightweight, manual-trigger Markdown-to-PDF conversion toolkit for **Windows 1
    ```bash
    ./run-diagnostics.sh
    ```
-4. **Convert a file:**
-   - **Dolphin:** Right-click any `.md` file → **Convert to Kobo PDF** (shows a desktop notification on success or a `kdialog` error box on failure).
-   - **Terminal:** `convert-to-kobo path/to/notes.md`
+4. **Convert a file or paper:**
+   - **Dolphin (`.md`, `.tex`, `.tar.gz`, `.zip`):** Right-click → **Convert to Kobo PDF**.
+   - **Dolphin (`.pdf`):** Right-click → **Convert to Kobo PDF** submenu → choose **Portrait Reflow (Default)**, **2-Column Native Vector**, or **Landscape Fit-Width (Vector)**.
+   - **Terminal:**
+     - Markdown: `convert-to-kobo path/to/notes.md` → `notes.pdf`
+     - LaTeX / archive: `convert-to-kobo path/to/paper.tex` or `paper.tar.gz` → `paper-kobo.pdf`
+     - arXiv ID or URL: `convert-to-kobo 2301.12345` or `https://arxiv.org/abs/2301.12345` → `2301.12345-kobo.pdf` (auto-falls back to arXiv PDF + `k2pdfopt` if PDF-only or LaTeX fails)
+     - Journal PDF: `convert-to-kobo --preset reflow path/to/journal.pdf` → `journal-kobo.pdf`
+   - **Optional `k2pdfopt` setup (for offline PDF reflow & arXiv PDF fallback):** Because `willus.com` uses a human CAPTCHA, download the Linux 64-bit binary manually from https://www.willus.com/k2pdfopt/download/, then run:
+     ```bash
+     mv ~/Downloads/k2pdfopt ~/.local/bin/k2pdfopt && chmod +x ~/.local/bin/k2pdfopt
+     ```
 
 ### Windows 11
 
@@ -69,8 +78,10 @@ A lightweight, manual-trigger Markdown-to-PDF conversion toolkit for **Windows 1
 <repo-root>/
 ├── .gitignore                   # Ignores generated PDFs (except sample-test.pdf), temp dumps, and PNGs
 ├── kobo-libra.typ               # Typst header template (geometry, typography, math/table/code rules)
-├── convert-to-kobo.sh           # Core Bash conversion script (multi-file, PATH setup, --gui feedback)
-├── install-linux.sh             # User-local Pandoc/Typst installer, CLI symlink & Dolphin Service Menu
+├── lib/
+│   └── paper_converter.py       # Cross-platform Python 3 stdlib core (md, tex/arXiv, EPS->PDF, k2pdfopt)
+├── convert-to-kobo.sh           # Linux Bash wrapper (PATH setup, --gui feedback, CLI flags)
+├── install-linux.sh             # User-local Pandoc/Typst installer, CLI symlink & Dolphin Service Menus
 ├── run-diagnostics.sh           # Linux automated diagnostic & regression test suite
 ├── convert-to-kobo.ps1          # Core PowerShell conversion script (multi-file, PATH refresh, error handling)
 ├── convert-to-kobo.bat          # Windows Explorer / SendTo launcher forwarding arguments to PowerShell
@@ -79,13 +90,16 @@ A lightweight, manual-trigger Markdown-to-PDF conversion toolkit for **Windows 1
 ├── sample-test.md               # Quick smoke-test fixture (headings, math, integrals, matrix, table, code)
 ├── sample-test.pdf              # Verified compiled output of sample-test.md
 ├── tests/
-│   └── chapter1-benchmark.md    # Real-world 50-page graduate math/control systems benchmark
+│   ├── chapter1-benchmark.md    # Real-world 50-page graduate math/control systems benchmark
+│   ├── sample-paper.tex         # Academic LaTeX fixture (twocolumn, macros, theorems, wide matrix, table)
+│   └── test_paper_converter.py  # Unit & integration tests for lib/paper_converter.py
 ├── README.md                    # Project documentation (this file)
 └── ANTIGRAVITY_HYDRATION.md     # Agent context-hydration runbook for future maintenance & upgrades
 ```
 
 **Shortcut / Menu Locations:**
-- **Linux (KDE Dolphin):** `~/.local/share/kio/servicemenus/convert-to-kobo.desktop` → `<repo-root>/convert-to-kobo.sh --gui %F`
+- **Linux (KDE Dolphin — `.md`, `.tex`, `.tar.gz`, `.zip`):** `~/.local/share/kio/servicemenus/convert-to-kobo.desktop` → `<repo-root>/convert-to-kobo.sh --gui %F`
+- **Linux (KDE Dolphin — `.pdf` submenu):** `~/.local/share/kio/servicemenus/convert-to-kobo-pdf.desktop` → `<repo-root>/convert-to-kobo.sh --gui --preset <preset> %F`
 - **Linux (CLI symlink):** `~/.local/bin/convert-to-kobo` → `<repo-root>/convert-to-kobo.sh`
 - **Windows (SendTo):** `%APPDATA%\Microsoft\Windows\SendTo\Convert to Kobo PDF.lnk` → `<repo-root>\convert-to-kobo.bat`
 
@@ -154,17 +168,32 @@ Get-Help .\run-diagnostics.ps1 -Detailed
 ```
 
 ### Converting via Command Line
-Each `<name>.pdf` is saved in the **same folder as its source `<name>.md` file**:
+- **Markdown (`.md`, `.markdown`, `.mdown`, `.mkd`)** → `<name>.pdf` in the source folder.
+- **PDF, `.tex`/`.ltx`, archives (`.tar.gz`, `.tgz`, `.tar`, `.zip`, `.gz`)** → `<name>-kobo.pdf` in the source folder (so original papers are never overwritten).
+- **arXiv ID or URL** → `<id>-kobo.pdf` in the current directory (or `--out-dir`).
 
 **Linux:**
 ```bash
-# Convert a single file (via CLI symlink or repo script)
+# Convert Markdown notes
 convert-to-kobo "/path/to/notes/Chapter 1.md"
 
-# Convert multiple files at once
-./convert-to-kobo.sh "/path/to/notes/Chapter 1.md" "/path/to/notes/Chapter 2.md"
+# Convert an arXiv paper (fetches .tex source, falls back to PDF+k2pdfopt if needed)
+convert-to-kobo 2301.12345
+convert-to-kobo --save-md --out-dir ~/Books https://arxiv.org/abs/2301.12345
 
-# Install/customize/uninstall Dolphin Service Menu & user-local binaries
+# Convert a local .tex file or arXiv source archive (with optional Markdown export)
+convert-to-kobo --save-md "/path/to/paper.tex"
+convert-to-kobo "/path/to/arxiv-source.tar.gz"
+
+# Reflow a journal PDF offline with k2pdfopt presets
+convert-to-kobo --preset reflow "/path/to/journal.pdf"
+convert-to-kobo --preset native-2col "/path/to/journal.pdf"
+convert-to-kobo --preset landscape "/path/to/journal.pdf"
+
+# Disable automatic arXiv PDF fallback
+convert-to-kobo --no-fallback 2301.12345
+
+# Install/customize/uninstall Dolphin Service Menus & user-local binaries
 ./install-linux.sh --menu-name "Kobo Math PDF"
 ./install-linux.sh --uninstall
 ```
@@ -210,6 +239,8 @@ Run the built-in test suite anytime you edit `kobo-libra.typ` or upgrade Pandoc/
 | :--- | :--- | :--- | :--- |
 | **Pandoc** | `3.14` (requires `3.14+`) | `winget install --exact --id JohnMacFarlane.Pandoc` | `./install-linux.sh` (installs to `~/.local/bin/pandoc`) |
 | **Typst** | `0.15.1` (`0.15+`) | `winget install --exact --id Typst.Typst` | `./install-linux.sh` (installs to `~/.local/bin/typst`) |
+| **Ghostscript** *(optional, `.eps` figures)* | `10.07+` | Usually preinstalled or via installer | `sudo dnf install ghostscript` (preinstalled on Fedora/Ultramarine) |
+| **k2pdfopt** *(optional, offline PDF reflow)* | Latest 64-bit | Manual download (`willus.com/k2pdfopt/download/`) | Manual download (`willus.com/k2pdfopt/download/`) → `~/.local/bin/k2pdfopt` |
 
 > **Important Version Note:** Typst 0.15+ removed several older deprecated math symbol names (e.g., `sect`, `minus.circle`, `times.circle`) in favor of `inter`, `minus.o`, `times.o`. Keep Pandoc at **3.14+** so its LaTeX-to-Typst math converter emits Typst 0.15-compatible symbols.
 

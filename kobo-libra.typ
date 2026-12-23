@@ -186,8 +186,11 @@
     keywords: keywords,
   )
   set document(
-    author: authors.map(author => content-to-string(author.name)).join(", ", last: " & "),
-  ) if authors != none and authors != ()
+    author: authors
+      .filter(author => author.at("name", default: none) != none)
+      .map(author => content-to-string(author.name))
+      .join(", ", last: " & "),
+  ) if authors != none and authors != () and authors.any(author => author.at("name", default: none) != none)
 
   show: _kobo-apply-styles.with(
     lang: lang,
@@ -228,9 +231,9 @@
           columns: (1fr,) * ncols,
           row-gutter: 0.6em,
           ..authors.map(author => align(center)[
-            #text(size: 9.5pt)[#author.name]
-            #if author.affiliation != "" and author.affiliation != [] [ \ #text(size: 8.5pt)[#author.affiliation]]
-            #if author.email != "" and author.email != [] [ \ #text(size: 8.5pt)[#author.email]]
+            #if author.at("name", default: none) != none [#text(size: 9.5pt)[#author.name]]
+            #if author.at("affiliation", default: none) != none and author.affiliation != "" and author.affiliation != [] [ \ #text(size: 8.5pt)[#author.affiliation]]
+            #if author.at("email", default: none) != none and author.email != "" and author.email != [] [ \ #text(size: 8.5pt)[#author.email]]
           ])
         )
       }

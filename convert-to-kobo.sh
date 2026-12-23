@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# Converts one or more Markdown (.md) files into Kobo Libra B&W sized PDFs using Pandoc and Typst.
+# Converts Markdown (.md), LaTeX/arXiv (.tex, .tar.gz, .zip, arXiv ID/URL), or PDF journal papers
+# into Kobo Libra B&W sized PDFs.
 set -uo pipefail
 
 SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 TEMPLATE_PATH="$SCRIPT_DIR/kobo-libra.typ"
+CONVERTER_PY="$SCRIPT_DIR/lib/paper_converter.py"
 
 # Ensure ~/.local/bin (and XDG_BIN_HOME) are on PATH even when launched from GUI menus
 BIN_DIR="${XDG_BIN_HOME:-$HOME/.local/bin}"
@@ -15,22 +17,31 @@ done
 export PATH
 
 GUI_MODE=0
-INPUT_FILES=()
-ERRORS=()
-CONVERTED_FILES=()
+PASS_ARGS=()
+INPUT_ARGS=()
 
 usage() {
     cat <<'EOF'
-Usage: convert-to-kobo.sh [--gui] <file1.md> [<file2.md> ...]
+Usage: convert-to-kobo.sh [OPTIONS] <input1> [<input2> ...]
 
-Converts one or more Markdown files (.md, .markdown, .mdown, .mkd) into
-107.0mm x 142.2mm monochrome PDFs tailored for a 7-inch Kobo Libra e-reader.
-Each generated PDF is saved alongside its source Markdown file.
+Converts Markdown notes, LaTeX/arXiv papers, or journal PDFs into
+107.0mm x 142.2mm monochrome PDFs tailored for a 7-inch Kobo Libra B&W e-reader.
+
+Supported inputs:
+  .md, .markdown, .mdown, .mkd   -> <name>.pdf (Pandoc + Typst)
+  .tex, .ltx                     -> <name>-kobo.pdf (Pandoc + Typst, EPS->PDF via gs)
+  .tar.gz, .tgz, .tar, .zip, .gz -> <name>-kobo.pdf (extracts root .tex or PDF-only)
+  arXiv ID or URL                -> <id>-kobo.pdf (e-print .tex; auto-fallback to PDF+k2pdfopt)
+  .pdf                           -> <name>-kobo.pdf (offline k2pdfopt reflow/crop)
 
 Options:
-  --gui       Show desktop notifications (notify-send) on success and a dialog
-              (kdialog/zenity) on error (used by Dolphin Service Menu)
-  -h, --help  Show this help message and exit
+  --preset <name>   k2pdfopt preset for PDFs: reflow (default), native-2col, landscape
+  -o, --out-dir <d> Write generated PDF(s) to directory <d>
+  --save-md         Also export Markdown (<name>-kobo.md) for .tex / arXiv inputs
+  --no-fallback     Do not fall back to arXiv PDF + k2pdfopt if .tex source is missing/fails
+  --gui             Show desktop notifications (notify-send) on success and a dialog
+                    (kdialog/zenity) on error (used by Dolphin Service Menus)
+  -h, --help        Show this help message and exit
 EOF
 }
 
@@ -40,6 +51,22 @@ while [[ $# -gt 0 ]]; do
             GUI_MODE=1
             shift
             ;;
+        --preset|-o|--out-dir)
+            if [[ $# -lt 2 || -z "${2:-}" ]]; then
+                echo "Error: $1 requires a value." >&2
+                exit 1
+            fi
+            PASS_ARGS+=("$1" "$2")
+            shift 2
+            ;;
+        --preset=*|--out-dir=*)
+            PASS_ARGS+=("$1")
+            shift
+            ;;
+        --save-md|--no-fallback)
+            PASS_ARGS+=("$1")
+            shift
+            ;;
         -h|--help)
             usage
             exit 0
@@ -47,7 +74,7 @@ while [[ $# -gt 0 ]]; do
         --)
             shift
             while [[ $# -gt 0 ]]; do
-                INPUT_FILES+=("$1")
+                INPUT_ARGS+=("$1")
                 shift
             done
             ;;
@@ -57,137 +84,84 @@ while [[ $# -gt 0 ]]; do
             exit 1
             ;;
         *)
-            INPUT_FILES+=("$1")
+            INPUT_ARGS+=("$1")
             shift
             ;;
     esac
 done
 
-report_errors() {
-    local -a messages=("$@")
-    local full_msg=""
-    local line_count=0
-
-    {
-        echo ""
-        echo "=== Kobo PDF Conversion Failed ==="
-        for msg in "${messages[@]}"; do
-            echo "$msg"
-        done
-        echo ""
-    } >&2
-
-    for msg in "${messages[@]}"; do
-        if [[ -n "$full_msg" ]]; then
-            full_msg+=$'\n\n'
+report_error_gui() {
+    local full_msg="$1"
+    local line_count
+    line_count="$(printf '%s\n' "$full_msg" | wc -l)"
+    if command -v kdialog >/dev/null 2>&1; then
+        if [[ "$line_count" -le 12 && "${#full_msg}" -le 700 ]]; then
+            kdialog --title "Kobo PDF Conversion Failed" --error "$full_msg" >/dev/null 2>&1 || true
+        else
+            local tmp_err
+            tmp_err="$(mktemp)"
+            printf '%s\n' "$full_msg" > "$tmp_err"
+            kdialog --title "Kobo PDF Conversion Failed" --textbox "$tmp_err" 720 420 >/dev/null 2>&1 || true
+            rm -f -- "$tmp_err"
         fi
-        full_msg+="$msg"
-    done
-
-    if [[ "$GUI_MODE" -eq 1 ]]; then
-        line_count="$(printf '%s\n' "$full_msg" | wc -l)"
-        if command -v kdialog >/dev/null 2>&1; then
-            if [[ "$line_count" -le 12 && "${#full_msg}" -le 700 ]]; then
-                kdialog --title "Kobo PDF Conversion Failed" --error "$full_msg" >/dev/null 2>&1 || true
-            else
-                local tmp_err
-                tmp_err="$(mktemp)"
-                printf '%s\n' "$full_msg" > "$tmp_err"
-                kdialog --title "Kobo PDF Conversion Failed" --textbox "$tmp_err" 720 420 >/dev/null 2>&1 || true
-                rm -f -- "$tmp_err"
-            fi
-        elif command -v zenity >/dev/null 2>&1; then
-            zenity --error --title="Kobo PDF Conversion Failed" --text="$full_msg" >/dev/null 2>&1 || true
-        elif command -v notify-send >/dev/null 2>&1; then
-            notify-send -u critical -a "Kobo PDF Converter" "Kobo PDF Conversion Failed" "$full_msg" >/dev/null 2>&1 || true
-        fi
+    elif command -v zenity >/dev/null 2>&1; then
+        zenity --error --title="Kobo PDF Conversion Failed" --text="$full_msg" >/dev/null 2>&1 || true
+    elif command -v notify-send >/dev/null 2>&1; then
+        notify-send -u critical -a "Kobo PDF Converter" "Kobo PDF Conversion Failed" "$full_msg" >/dev/null 2>&1 || true
     fi
 }
 
-if [[ "${#INPUT_FILES[@]}" -eq 0 ]]; then
-    report_errors "No input Markdown (.md) files were provided." "Usage: convert-to-kobo [--gui] <file1.md> [<file2.md> ...]"
+if ! command -v python3 >/dev/null 2>&1; then
+    msg="python3 was not found on PATH."
+    echo "" >&2
+    echo "=== Kobo PDF Conversion Failed ===" >&2
+    echo "$msg" >&2
+    echo "" >&2
+    [[ "$GUI_MODE" -eq 1 ]] && report_error_gui "$msg"
     exit 1
 fi
 
-if [[ ! -f "$TEMPLATE_PATH" ]]; then
-    report_errors "Template file not found: $TEMPLATE_PATH"
+if [[ ! -f "$CONVERTER_PY" ]]; then
+    msg="Converter module not found: $CONVERTER_PY"
+    echo "" >&2
+    echo "=== Kobo PDF Conversion Failed ===" >&2
+    echo "$msg" >&2
+    echo "" >&2
+    [[ "$GUI_MODE" -eq 1 ]] && report_error_gui "$msg"
     exit 1
 fi
 
-if ! command -v pandoc >/dev/null 2>&1; then
-    report_errors "pandoc was not found on PATH. Run $SCRIPT_DIR/install-linux.sh to install Pandoc 3.14+."
-    exit 1
-fi
+if [[ "$GUI_MODE" -eq 1 ]]; then
+    tmp_err="$(mktemp)"
+    out_lines="$(python3 "$CONVERTER_PY" --template "$TEMPLATE_PATH" --print-outputs "${PASS_ARGS[@]}" -- "${INPUT_ARGS[@]}" 2>"$tmp_err")"
+    rc=$?
+    err_text="$(cat "$tmp_err")"
+    rm -f -- "$tmp_err"
 
-if ! command -v typst >/dev/null 2>&1; then
-    report_errors "typst was not found on PATH. Run $SCRIPT_DIR/install-linux.sh to install Typst 0.15+."
-    exit 1
-fi
-
-for raw_path in "${INPUT_FILES[@]}"; do
-    # Skip empty/whitespace arguments
-    if [[ -z "${raw_path//[[:space:]]/}" ]]; then
-        continue
+    if [[ "$rc" -ne 0 ]]; then
+        printf '%s\n' "$err_text" >&2
+        report_error_gui "$err_text"
+        exit "$rc"
     fi
 
-    if [[ ! -f "$raw_path" ]]; then
-        ERRORS+=("File not found: $raw_path")
-        continue
+    if [[ -n "$err_text" ]]; then
+        printf '%s\n' "$err_text" >&2
     fi
 
-    if ! full_path="$(realpath -- "$raw_path" 2>&1)"; then
-        ERRORS+=("Invalid file path '$raw_path': $full_path")
-        continue
-    fi
-
-    file_name="$(basename -- "$full_path")"
-    ext=""
-    if [[ "$file_name" == *.* ]]; then
-        ext=".${file_name##*.}"
-    fi
-    ext_lower="${ext,,}"
-
-    case "$ext_lower" in
-        .md|.markdown|.mdown|.mkd) ;;
-        *)
-            ERRORS+=("Skipped non-Markdown file: $full_path")
-            continue
-            ;;
-    esac
-
-    source_dir="$(dirname -- "$full_path")"
-    base_name="${file_name%.*}"
-    output_pdf="$source_dir/$base_name.pdf"
-
-    pandoc_output=""
-    if pandoc_output="$(cd "$source_dir" && pandoc "$full_path" -o "$output_pdf" --pdf-engine=typst --include-in-header="$TEMPLATE_PATH" 2>&1)"; then
-        CONVERTED_FILES+=("$output_pdf")
-    else
-        exit_code=$?
-        details="$(printf '%s' "$pandoc_output" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
-        if [[ -z "$details" ]]; then
-            details="Pandoc exited with code $exit_code."
+    if command -v notify-send >/dev/null 2>&1; then
+        mapfile -t converted_files <<< "$out_lines"
+        # Filter empty lines
+        valid_files=()
+        for f in "${converted_files[@]}"; do
+            [[ -n "$f" ]] && valid_files+=("$f")
+        done
+        if [[ "${#valid_files[@]}" -eq 1 ]]; then
+            notify-send -a "Kobo PDF Converter" -i application-pdf "Converted to Kobo PDF" "Saved $(basename -- "${valid_files[0]}")" >/dev/null 2>&1 || true
+        elif [[ "${#valid_files[@]}" -gt 1 ]]; then
+            notify-send -a "Kobo PDF Converter" -i application-pdf "Converted to Kobo PDF" "Converted ${#valid_files[@]} files to Kobo PDF" >/dev/null 2>&1 || true
         fi
-        ERRORS+=("Failed converting '$full_path':"$'\n'"$details")
     fi
-done
-
-if [[ "${#ERRORS[@]}" -gt 0 ]]; then
-    report_errors "${ERRORS[@]}"
-    exit 1
+    exit 0
+else
+    exec python3 "$CONVERTER_PY" --template "$TEMPLATE_PATH" "${PASS_ARGS[@]}" -- "${INPUT_ARGS[@]}"
 fi
-
-if [[ "${#CONVERTED_FILES[@]}" -eq 0 ]]; then
-    report_errors "No valid input Markdown (.md) files were provided."
-    exit 1
-fi
-
-if [[ "$GUI_MODE" -eq 1 ]] && command -v notify-send >/dev/null 2>&1; then
-    if [[ "${#CONVERTED_FILES[@]}" -eq 1 ]]; then
-        notify-send -a "Kobo PDF Converter" -i application-pdf "Converted to Kobo PDF" "Saved $(basename -- "${CONVERTED_FILES[0]}")" >/dev/null 2>&1 || true
-    else
-        notify-send -a "Kobo PDF Converter" -i application-pdf "Converted to Kobo PDF" "Converted ${#CONVERTED_FILES[@]} Markdown files to PDF" >/dev/null 2>&1 || true
-    fi
-fi
-
-exit 0

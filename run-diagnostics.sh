@@ -10,6 +10,8 @@ INSTALLER_PATH="$SCRIPT_DIR/install-linux.sh"
 BIN_DIR="${XDG_BIN_HOME:-$HOME/.local/bin}"
 CLI_LINK="$BIN_DIR/convert-to-kobo"
 SERVICEMENU_FILE="${XDG_DATA_HOME:-$HOME/.local/share}/kio/servicemenus/convert-to-kobo.desktop"
+PDF_SERVICEMENU_FILE="${XDG_DATA_HOME:-$HOME/.local/share}/kio/servicemenus/convert-to-kobo-pdf.desktop"
+CONVERTER_PY="$SCRIPT_DIR/lib/paper_converter.py"
 
 for candidate in "$BIN_DIR" "$HOME/.local/bin"; do
     if [[ -d "$candidate" && ":${PATH}:" != *":${candidate}:"* ]]; then
@@ -81,11 +83,13 @@ if [[ -t 1 ]]; then
     C_GREEN=$'\033[32m'
     C_RED=$'\033[31m'
     C_CYAN=$'\033[36m'
+    C_YELLOW=$'\033[33m'
     C_RESET=$'\033[0m'
 else
     C_GREEN=""
     C_RED=""
     C_CYAN=""
+    C_YELLOW=""
     C_RESET=""
 fi
 
@@ -194,9 +198,9 @@ else
     add_check_result "Typst installed" 0 "typst not found on PATH"
 fi
 
-# 2. Core workspace files, CLI symlink, and Dolphin Service Menu
+# 2. Core workspace files, CLI symlink, and Dolphin Service Menus
 missing_core=()
-for f in "$TEMPLATE_PATH" "$CONVERTER_PATH" "$INSTALLER_PATH"; do
+for f in "$TEMPLATE_PATH" "$CONVERTER_PATH" "$INSTALLER_PATH" "$CONVERTER_PY"; do
     if [[ ! -f "$f" ]]; then
         missing_core+=("$(basename -- "$f")")
     fi
@@ -208,7 +212,7 @@ for f in "$CONVERTER_PATH" "$INSTALLER_PATH" "$SCRIPT_DIR/run-diagnostics.sh"; d
     fi
 done
 if [[ "${#missing_core[@]}" -eq 0 && "${#non_exec[@]}" -eq 0 ]]; then
-    add_check_result "Workspace files present" 1 "kobo-libra.typ, convert-to-kobo.sh, install-linux.sh (executable)"
+    add_check_result "Workspace files present" 1 "kobo-libra.typ, convert-to-kobo.sh, install-linux.sh, lib/paper_converter.py"
 else
     details=""
     [[ "${#missing_core[@]}" -gt 0 ]] && details+="Missing: ${missing_core[*]}. "
@@ -237,6 +241,25 @@ if [[ -r "$SERVICEMENU_FILE" ]]; then
     fi
 else
     add_check_result "Dolphin Service Menu" 0 "Not found at $SERVICEMENU_FILE (run ./install-linux.sh)"
+fi
+
+if [[ -r "$PDF_SERVICEMENU_FILE" ]]; then
+    pdf_exec_count="$(grep -cE "^Exec=.*convert-to-kobo\\.sh.*--preset" "$PDF_SERVICEMENU_FILE" || true)"
+    if [[ "$pdf_exec_count" -ge 3 ]]; then
+        add_check_result "Dolphin PDF submenu" 1 "$PDF_SERVICEMENU_FILE ($pdf_exec_count presets)"
+    else
+        add_check_result "Dolphin PDF submenu" 0 "Expected 3 preset actions in $PDF_SERVICEMENU_FILE (found $pdf_exec_count)"
+    fi
+else
+    add_check_result "Dolphin PDF submenu" 0 "Not found at $PDF_SERVICEMENU_FILE (run ./install-linux.sh)"
+fi
+
+# 2b. Python unit tests
+if unit_out="$(python3 -m unittest discover -s "$SCRIPT_DIR/tests" -p "test_*.py" 2>&1)"; then
+    unit_summary="$(printf '%s\n' "$unit_out" | tail -n1)"
+    add_check_result "Python unit tests" 1 "$unit_summary"
+else
+    add_check_result "Python unit tests" 0 "$(printf '%s\n' "$unit_out" | tail -n 8)"
 fi
 
 # 3. Pandoc <-> Typst math-symbol compatibility matrix
@@ -333,6 +356,26 @@ for md_file in "${FIXTURES[@]}"; do
     fi
 done
 
+# 4b. LaTeX fixture conversion (tests/sample-paper.tex -> sample-paper-kobo.pdf in temp dir)
+SAMPLE_TEX="$SCRIPT_DIR/tests/sample-paper.tex"
+if [[ -f "$SAMPLE_TEX" ]]; then
+    tex_out="$("$CONVERTER_PATH" --out-dir "$TEMP_DIR" "$SAMPLE_TEX" 2>&1)"
+    tex_exit=$?
+    tex_trimmed="$(printf '%s' "$tex_out" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+    tex_pdf="$TEMP_DIR/sample-paper-kobo.pdf"
+    if [[ "$tex_exit" -eq 0 && -z "$tex_trimmed" ]]; then
+        geom="$(test_pdf_geometry "$tex_pdf")"
+        IFS='|' read -r g_status _ g_msg <<< "$geom"
+        if [[ "$g_status" == "VALID" ]]; then
+            add_check_result "Fixture: sample-paper.tex" 1 "$g_msg; 0 warnings"
+        else
+            add_check_result "Fixture: sample-paper.tex" 0 "$g_msg"
+        fi
+    else
+        add_check_result "Fixture: sample-paper.tex" 0 "Exit=$tex_exit; $tex_trimmed"
+    fi
+fi
+
 # 5. Error-handling path verification (missing file should exit non-zero and print error banner)
 missing_md="$TEMP_DIR/intentionally-missing.md"
 err_out="$("$CONVERTER_PATH" "$missing_md" 2>&1)"
@@ -341,6 +384,21 @@ if [[ "$err_exit" -ne 0 && "$err_out" == *"Kobo PDF Conversion Failed"* && "$err
     add_check_result "Error-handling path (missing file)" 1 "Exit=$err_exit; reported missing file banner cleanly"
 else
     add_check_result "Error-handling path (missing file)" 0 "Exit=$err_exit; unexpected output: $err_out"
+fi
+
+# 6. Optional k2pdfopt availability check (non-fatal if not downloaded yet)
+if k2_path="$(command -v k2pdfopt 2>/dev/null)"; then
+    k2_src="$TEMP_DIR/k2-input.pdf"
+    k2_out_dir="$TEMP_DIR/k2-out"
+    mkdir -p "$k2_out_dir"
+    cp "$SCRIPT_DIR/sample-test.pdf" "$k2_src"
+    if k2_msg="$("$CONVERTER_PATH" --preset reflow --out-dir "$k2_out_dir" "$k2_src" 2>&1)" && [[ -s "$k2_out_dir/k2-input-kobo.pdf" ]]; then
+        add_check_result "k2pdfopt reflow check" 1 "$k2_path (output created)"
+    else
+        add_check_result "k2pdfopt reflow check" 0 "k2pdfopt failed: $k2_msg"
+    fi
+else
+    printf '%s[INFO] k2pdfopt not installed yet (optional until downloaded from https://www.willus.com/k2pdfopt/download/ into ~/.local/bin/k2pdfopt)%s\n' "$C_YELLOW" "$C_RESET"
 fi
 
 echo ""

@@ -1,0 +1,96 @@
+\documentclass[twocolumn]{article}
+\usepackage{amsmath,amssymb,amsthm,graphicx}
+
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\E}{\mathbb{E}}
+\newcommand{\norm}[1]{\left\|#1\right\|}
+\DeclareMathOperator{\Tr}{Tr}
+
+\newtheorem{theorem}{Theorem}
+\newtheorem{lemma}{Lemma}
+
+\title{Moment Bounds for Positive Stochastic Reaction Networks}
+\author{A. Researcher \and B. Collaborator}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We study semidefinite moment relaxations for continuous-time Markov chains
+arising in biomolecular feedback networks. Using Hankel and Stieltjes
+positivity conditions, we certify rigorous upper and lower bounds on
+stationary means and variances without ad-hoc moment closures.
+\end{abstract}
+
+\section{Problem Formulation}
+Consider a reaction network with species count vector $X(t) \in \mathbb{Z}_{\ge 0}^n$
+and stoichiometry matrix $S \in \mathbb{Z}^{n \times m}$. Under the chemical
+master equation (CME), the stationary expectation of any bounded test function
+$f: \R^n \to \R$ satisfies $\E[\mathcal{A} f(X)] = 0$, where $\mathcal{A}$
+is the infinitesimal generator.
+
+\begin{theorem}
+Let $m_k = \E[X^k]$ denote the $k$-th stationary moment of a one-species
+homodimerization network with state vector living in $\R_{\ge 0}$. For every
+relaxation order $d \ge 1$, the Hankel and shifted Hankel matrices satisfy
+\begin{equation}
+H_0^{(d)} =
+\begin{bmatrix}
+1 & m_1 & \cdots & m_d \\
+m_1 & m_2 & \cdots & m_{d+1} \\
+\vdots & \vdots & \ddots & \vdots \\
+m_d & m_{d+1} & \cdots & m_{2d}
+\end{bmatrix} \succeq 0,
+\qquad
+H_1^{(d)} =
+\begin{bmatrix}
+m_1 & m_2 & \cdots & m_{d+1} \\
+m_2 & m_3 & \cdots & m_{d+2} \\
+\vdots & \vdots & \ddots & \vdots \\
+m_{d+1} & m_{d+2} & \cdots & m_{2d+1}
+\end{bmatrix} \succeq 0.
+\end{equation}
+\end{theorem}
+
+\begin{lemma}
+For any positive semidefinite matrix $P \succeq 0$, the Frobenius norm
+satisfies $\norm{P}_F \le \Tr(P)$.
+\end{lemma}
+
+\section{Numerical Summary}
+Table~\ref{tab:bounds} summarizes stationary mean bounds across copy-number
+regimes $\alpha = k_1 / k_2$.
+
+\begin{table}[h]
+\centering
+\caption{Certified stationary mean bounds for homodimerization.}
+\label{tab:bounds}
+\begin{tabular}{lrrr}
+\hline
+$\alpha$ & Lower Bound & Exact CME & Upper Bound \\
+\hline
+0.5 & 0.881 & 0.888 & 0.895 \\
+1.0 & 1.154 & 1.158 & 1.162 \\
+4.0 & 2.136 & 2.138 & 2.140 \\
+9.0 & 3.133 & 3.134 & 3.135 \\
+\hline
+\end{tabular}
+\end{table}
+
+\section{Discussion}
+As shown in~\cite{ghadyani2017} and~\cite{lasserre2001}, increasing the
+relaxation order $d$ yields monotonically tightening bounds that converge
+rapidly even in the low-copy stochastic regime.
+
+\begin{thebibliography}{9}
+\bibitem{ghadyani2017}
+M. Ghadyani et al., ``Moment bounds for stochastic reaction networks,''
+\emph{Automatica}, vol. 84, pp. 12--20, 2017.
+
+\bibitem{lasserre2001}
+J. B. Lasserre, ``Global optimization with polynomials and the problem of moments,''
+\emph{SIAM Journal on Optimization}, vol. 11, no. 3, pp. 796--817, 2001.
+\end{thebibliography}
+
+\end{document}

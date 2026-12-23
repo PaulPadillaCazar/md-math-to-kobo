@@ -14,7 +14,11 @@
   - `pandoc 3.14` (Linux: `~/.local/bin/pandoc` installed by `./install-linux.sh`; Windows: `C:\Program Files\Pandoc\pandoc.exe` via `winget` ID `JohnMacFarlane.Pandoc`)
   - `typst 0.15.1` (Linux: `~/.local/bin/typst` installed by `./install-linux.sh`; Windows: via `winget` ID `Typst.Typst`)
 - **Primary User Workflow:** Converting math-dense Obsidian Markdown study notes (e.g., control theory / biomolecular systems chapters with LaTeX math, multi-column tables, blockquotes, and Python code) into PDFs tailored for a **7-inch monochrome Kobo Libra B&W e-reader** via **KDE Dolphin right-click → Convert to Kobo PDF**, `convert-to-kobo` CLI, or Windows File Explorer **Send to → Convert to Kobo PDF**.
-- **Output Location Invariant:** PDFs are always written to the **same directory** as the source `.md` file (`<sourceDir>/<baseName>.pdf`).
+- **Output Location & Naming Invariant:**
+  - `.md`/`.markdown`/`.mdown`/`.mkd` → `<sourceDir>/<baseName>.pdf` (unchanged for backward compatibility).
+  - `.pdf`, `.tex`/`.ltx`, archives (`.tar.gz`/`.tgz`/`.tar`/`.zip`/`.gz`) → `<sourceDir>/<baseName>-kobo.pdf` (or `--out-dir`) so original journal PDFs are never overwritten.
+  - arXiv ID/URL → `<cwd>/<sanitized-id>-kobo.pdf` (or `--out-dir`).
+  - Opt-in `--save-md` writes `<baseName>-kobo.md` alongside `<baseName>-kobo.pdf`.
 
 ---
 
@@ -24,18 +28,22 @@
 | :--- | :--- |
 | `.gitignore` | Ignores generated PDFs (keeping `sample-test.pdf` as a smoke-test artifact), temporary `.tmp.typ`/`debug.typ` dumps, and PNGs. |
 | `kobo-libra.typ` | Typst header passed via `--include-in-header`. Overrides Pandoc's `conf(...)` and sets Kobo geometry (`107.0mm × 142.2mm`, `5.5mm` margins), monochrome `#000000` on `#ffffff` styling, auto-scaling display math, multi-page breakable tables, and wrapped monochrome code blocks. |
-| `convert-to-kobo.sh` | Linux multi-file Bash converter. Resolves real script dir via `readlink -f`, prepends `~/.local/bin` to `PATH`, runs Pandoc from each source file's directory, exits silently (`0`) in CLI mode, or emits `notify-send` / `kdialog` (`zenity` fallback) feedback in `--gui` mode. |
-| `install-linux.sh` | Linux user-local installer/uninstaller. Downloads Pandoc `3.14` and Typst `0.15.1` (`x86_64`/`aarch64`) into `~/.local/bin`, creates `~/.local/bin/convert-to-kobo` symlink, and installs `~/.local/share/kio/servicemenus/convert-to-kobo.desktop`. |
-| `run-diagnostics.sh` | Linux automated regression & diagnostic suite (tool versions, executable files, CLI symlink, Dolphin Service Menu target, math-symbol matrix, `sample-test.md`, `tests/chapter1-benchmark.md`, optional extra files, exact `107.0mm × 142.2mm` `/MediaBox` audit via `python3`, 0 warnings check, missing-file error path). |
+| `lib/paper_converter.py` | Cross-platform Python 3 stdlib engine supporting Markdown, `.tex`/`.ltx`, `.tar.gz`/`.tgz`/`.tar`/`.zip`/`.gz` archives, arXiv IDs/URLs (with PDF+`k2pdfopt` fallback), Ghostscript `.eps`→`.pdf` conversion, `.bbl` inlining, `\includegraphics` extension resolution & width clamping, optional `--save-md`, and offline `k2pdfopt` presets (`reflow`, `native-2col`, `landscape`). |
+| `convert-to-kobo.sh` | Linux Bash wrapper. Resolves real script dir via `readlink -f`, prepends `~/.local/bin` to `PATH`, delegates to `lib/paper_converter.py`, exits silently (`0`) in CLI mode, or emits `notify-send` / `kdialog` (`zenity` fallback) feedback in `--gui` mode. |
+| `install-linux.sh` | Linux user-local installer/uninstaller. Downloads Pandoc `3.14` and Typst `0.15.1` (`x86_64`/`aarch64`) into `~/.local/bin`, creates `~/.local/bin/convert-to-kobo` symlink, installs both Dolphin Service Menus (`convert-to-kobo.desktop` and `convert-to-kobo-pdf.desktop`), and prints manual setup instructions if `k2pdfopt` is missing. |
+| `run-diagnostics.sh` | Linux automated regression & diagnostic suite (tool versions, executable files, CLI symlink, both Dolphin Service Menus, Python unit tests, math-symbol matrix, `sample-test.md`, `tests/chapter1-benchmark.md`, `tests/sample-paper.tex`, optional extra files, exact `107.0mm × 142.2mm` `/MediaBox` audit via `python3`, 0 warnings check, missing-file error path, optional `k2pdfopt` check). |
 | `convert-to-kobo.ps1` | Windows multi-file converter. Refreshes Machine+User `PATH` from registry, sets UTF-8 console encoding, `Push-Location`s to each source file's folder, invokes `pandoc "<in>.md" -o "<out>.pdf" --pdf-engine=typst --include-in-header="<abs>\kobo-libra.typ"`, exits silently (`0`) on success, or formats clean Pandoc/Typst errors and pauses (`Read-Host`) on failure (`1`). |
 | `convert-to-kobo.bat` | Thin Windows `cmd.exe` wrapper (`chcp 65001 >nul` + `powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0convert-to-kobo.ps1" %*`) targeted by the Windows `SendTo` shortcut. |
 | `install-sendto-shortcut.ps1` | Portable Windows installer/uninstaller creating `%APPDATA%\Microsoft\Windows\SendTo\<ShortcutName>.lnk` pointing to `convert-to-kobo.bat` via `$PSScriptRoot`. |
 | `run-diagnostics.ps1` | Windows 8-check automated regression & diagnostic suite (tool versions, files, `SendTo` `.lnk` target, math-symbol matrix, `sample-test.md`, `tests/chapter1-benchmark.md`, optional `-ExtraFiles`, exact `107.0mm × 142.2mm` PDF `/MediaBox` audit on every page, 0 warnings check, missing-file error path). |
 | `sample-test.md` | Minimal smoke-test fixture (headings, prose, `$E = mc^2$`, aligned math, integrals, matrix, Greek, 4-col table, long code line with unbroken URL). |
 | `tests/chapter1-benchmark.md` | Real-world 50-page stress-test fixture (wide equations, dual 4×4 matrices, 6-column tables both standalone and inside blockquotes, Python code blocks, Unicode superscripts). |
+| `tests/sample-paper.tex` | Academic LaTeX fixture (`twocolumn`, custom macros, theorems/lemmas, wide 4×4 Hankel matrix, table, bibliography). |
+| `tests/test_paper_converter.py` | Python `unittest` suite for arXiv parsing, output naming, safe archive extraction, EPS→PDF conversion, `.bbl` inlining, `k2pdfopt` preset flags, arXiv fallback, and end-to-end `sample-paper.tex` conversion. |
 | `README.md` | User-facing project documentation, Quick Start (Linux & Windows), CLI help reference, and troubleshooting. |
 | `~/.local/bin/convert-to-kobo` | Linux CLI symlink targeting `<repo-root>/convert-to-kobo.sh`. |
-| `~/.local/share/kio/servicemenus/convert-to-kobo.desktop` | KDE Plasma 6 Dolphin Service Menu (`chmod 755`) invoking `<repo-root>/convert-to-kobo.sh --gui %F`. |
+| `~/.local/share/kio/servicemenus/convert-to-kobo.desktop` | KDE Plasma 6 Dolphin Service Menu (`chmod 755`) for `.md`, `.tex`, `.tar.gz`, `.tgz`, `.zip`. |
+| `~/.local/share/kio/servicemenus/convert-to-kobo-pdf.desktop` | KDE Plasma 6 Dolphin PDF submenu (`chmod 755`) offering all 3 `k2pdfopt` presets. |
 | `%APPDATA%\Microsoft\Windows\SendTo\Convert to Kobo PDF.lnk` | Windows SendTo shortcut targeting `<repo-root>\convert-to-kobo.bat`. |
 
 ---
@@ -71,6 +79,13 @@
 - KDE Dolphin Service Menu launches often do not source `.bashrc`/`.zshrc`, so `convert-to-kobo.sh` and `run-diagnostics.sh` explicitly prepend `~/.local/bin` to `PATH`.
 - Keep GUI feedback (`notify-send` / `kdialog`) strictly behind `--gui` (used in `convert-to-kobo.desktop` `Exec=... --gui %F`) so CLI and diagnostic runs remain scriptable and quiet on exit `0`.
 - Keep `chmod 755` on `~/.local/share/kio/servicemenus/convert-to-kobo.desktop` so KDE KIO treats the desktop entry as executable/trusted.
+
+### Invariant H: arXiv / LaTeX Preprocessing & Offline `k2pdfopt` Presets
+- Never overwrite an input `.pdf`; write `<stem>-kobo.pdf` for PDF/TeX/arXiv inputs while keeping `.md` → `<stem>.pdf`.
+- Always extract archives safely (`tarfile.extractall(..., filter="data")` and prefix-checked `zipfile` extraction) and handle single gzipped `.tex` payloads plus PDF-only arXiv submissions.
+- Convert `.eps`/`.ps` figures to cropped vector `.pdf` via Ghostscript (`gs -dSAFER -dEPSCrop`), since Typst `0.15.1` embeds vector `.pdf` images natively.
+- Always clamp oversized explicit `\includegraphics` widths (`> 96.0mm`) to `\linewidth`, and inline `.bbl` when `.bib` is absent (common in arXiv bundles).
+- `k2pdfopt` presets target Kobo Libra B&W (`1264 × 1680 px`, `300 dpi`) with `-ui- -x`: `reflow` (`-col 2 -wrap+`), `native-2col` (`-col 2 -n -wrap-`), `landscape` (`-ls -n -wrap- -col 1`). Never bypass the `willus.com` CAPTCHA automatically; document manual install into `~/.local/bin/k2pdfopt`.
 
 ### Invariant G: Windows Sandbox & PowerShell 5.1 Gotchas
 - In Antigravity's Windows sandbox, executing `pandoc`, `typst`, `winget`, `git`, `gh`, or accessing `%APPDATA%\Microsoft\Windows\SendTo` requires `BypassSandbox: true` (always keep those commands isolated from pure workspace reads).

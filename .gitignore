@@ -1,11 +1,14 @@
-# Generated PDFs (keep sample-test.pdf as a small preview artifact)
+# Generated PDFs & exported Markdown (keep sample-test.pdf as a small preview artifact)
 *.pdf
 !sample-test.pdf
+*-kobo.md
 
-# Temporary / debug Typst dumps and rendered page PNGs
+# Temporary / debug Typst dumps, Python bytecode, and rendered page PNGs
 *.tmp.typ
 debug.typ
 *.png
+__pycache__/
+*.pyc
 
 # OS & editor junk
 Thumbs.db

@@ -12,6 +12,7 @@ TYPST_MIN_VERSION="0.15"
 BIN_DIR="${XDG_BIN_HOME:-$HOME/.local/bin}"
 SERVICEMENU_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/kio/servicemenus"
 MENU_FILE="$SERVICEMENU_DIR/convert-to-kobo.desktop"
+PDF_MENU_FILE="$SERVICEMENU_DIR/convert-to-kobo-pdf.desktop"
 CLI_LINK="$BIN_DIR/convert-to-kobo"
 
 MENU_NAME="Convert to Kobo PDF"
@@ -77,12 +78,14 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ "$UNINSTALL" -eq 1 ]]; then
-    if [[ -e "$MENU_FILE" || -L "$MENU_FILE" ]]; then
-        rm -f -- "$MENU_FILE"
-        echo "Removed Dolphin Service Menu: $MENU_FILE"
-    else
-        echo "Dolphin Service Menu not found (nothing to remove): $MENU_FILE"
-    fi
+    for mfile in "$MENU_FILE" "$PDF_MENU_FILE"; do
+        if [[ -e "$mfile" || -L "$mfile" ]]; then
+            rm -f -- "$mfile"
+            echo "Removed Dolphin Service Menu: $mfile"
+        else
+            echo "Dolphin Service Menu not found (nothing to remove): $mfile"
+        fi
+    done
 
     if [[ -L "$CLI_LINK" || -e "$CLI_LINK" ]]; then
         rm -f -- "$CLI_LINK"
@@ -214,7 +217,7 @@ if [[ "$SKIP_DEPS" -eq 0 ]]; then
 fi
 
 # Ensure repository scripts are executable
-for script_name in convert-to-kobo.sh install-linux.sh run-diagnostics.sh; do
+for script_name in convert-to-kobo.sh install-linux.sh run-diagnostics.sh lib/paper_converter.py; do
     if [[ -f "$SCRIPT_DIR/$script_name" ]]; then
         chmod +x "$SCRIPT_DIR/$script_name"
     fi
@@ -230,7 +233,7 @@ echo "Installed CLI symlink: $CLI_LINK -> $SCRIPT_DIR/convert-to-kobo.sh"
 cat > "$MENU_FILE" <<EOF
 [Desktop Entry]
 Type=Service
-MimeType=text/markdown;text/x-markdown;
+MimeType=text/markdown;text/x-markdown;text/x-tex;application/x-tex;application/x-compressed-tar;application/gzip;application/zip;
 Actions=convertToKoboPdf;
 Icon=application-pdf
 
@@ -241,6 +244,50 @@ Exec="${SCRIPT_DIR}/convert-to-kobo.sh" --gui %F
 EOF
 chmod 755 "$MENU_FILE"
 echo "Installed Dolphin Service Menu: $MENU_FILE"
+
+cat > "$PDF_MENU_FILE" <<EOF
+[Desktop Entry]
+Type=Service
+MimeType=application/pdf;
+X-KDE-Submenu=${MENU_NAME}
+Actions=koboReflow;koboNative2Col;koboLandscape;
+Icon=application-pdf
+
+[Desktop Action koboReflow]
+Name=Portrait Reflow (Default)
+Icon=application-pdf
+Exec="${SCRIPT_DIR}/convert-to-kobo.sh" --gui --preset reflow %F
+
+[Desktop Action koboNative2Col]
+Name=2-Column Native Vector
+Icon=application-pdf
+Exec="${SCRIPT_DIR}/convert-to-kobo.sh" --gui --preset native-2col %F
+
+[Desktop Action koboLandscape]
+Name=Landscape Fit-Width (Vector)
+Icon=application-pdf
+Exec="${SCRIPT_DIR}/convert-to-kobo.sh" --gui --preset landscape %F
+EOF
+chmod 755 "$PDF_MENU_FILE"
+echo "Installed Dolphin PDF Submenu: $PDF_MENU_FILE"
+
+# Non-fatal checks for optional journal PDF tools
+if command -v gs >/dev/null 2>&1; then
+    echo "Ghostscript found (for .eps -> .pdf figures): $(command -v gs)"
+else
+    echo ""
+    echo "Note: Ghostscript ('gs') not found. Install it if you convert .tex papers with .eps figures."
+fi
+
+if command -v k2pdfopt >/dev/null 2>&1; then
+    echo "k2pdfopt found (for offline PDF reflow): $(command -v k2pdfopt)"
+else
+    echo ""
+    echo "Note: k2pdfopt is not installed yet (needed for offline .pdf journal reflow & arXiv PDF fallback)."
+    echo "Because willus.com uses a human CAPTCHA, download the Linux 64-bit binary manually:"
+    echo "  1. Open https://www.willus.com/k2pdfopt/download/"
+    echo "  2. Run: mv ~/Downloads/k2pdfopt $BIN_DIR/k2pdfopt && chmod +x $BIN_DIR/k2pdfopt"
+fi
 
 if [[ ":${PATH}:" != *":${BIN_DIR}:"* ]]; then
     echo ""

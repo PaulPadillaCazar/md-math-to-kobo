@@ -1,0 +1,262 @@
+"""Unit and integration tests for lib/paper_converter.py."""
+
+from __future__ import annotations
+
+import gzip
+import io
+import pathlib
+import shutil
+import sys
+import tarfile
+import tempfile
+import unittest
+import zipfile
+from unittest import mock
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "lib"))
+
+import paper_converter as pc  # noqa: E402
+
+
+class TestArxivParsing(unittest.TestCase):
+    def test_modern_and_versioned_ids(self) -> None:
+        self.assertEqual(pc.parse_arxiv_id("2301.12345"), ("2301.12345", "2301.12345"))
+        self.assertEqual(pc.parse_arxiv_id("1706.03762v7"), ("1706.03762v7", "1706.03762v7"))
+        self.assertEqual(pc.parse_arxiv_id("arxiv:2106.09685v2"), ("2106.09685v2", "2106.09685v2"))
+
+    def test_legacy_ids(self) -> None:
+        self.assertEqual(pc.parse_arxiv_id("hep-th/9901001"), ("hep-th/9901001", "hep-th-9901001"))
+        self.assertEqual(pc.parse_arxiv_id("math.OC/0601234v1"), ("math.OC/0601234v1", "math.OC-0601234v1"))
+
+    def test_urls(self) -> None:
+        self.assertEqual(pc.parse_arxiv_id("https://arxiv.org/abs/2301.12345"), ("2301.12345", "2301.12345"))
+        self.assertEqual(pc.parse_arxiv_id("https://www.arxiv.org/pdf/2301.12345v2.pdf"), ("2301.12345v2", "2301.12345v2"))
+        self.assertEqual(pc.parse_arxiv_id("https://arxiv.org/e-print/hep-th/9901001"), ("hep-th/9901001", "hep-th-9901001"))
+
+    def test_non_arxiv(self) -> None:
+        self.assertIsNone(pc.parse_arxiv_id("notes.md"))
+        self.assertIsNone(pc.parse_arxiv_id("https://example.com/paper.pdf"))
+        self.assertIsNone(pc.parse_arxiv_id("12345"))
+
+
+class TestOutputPaths(unittest.TestCase):
+    def test_naming_conventions(self) -> None:
+        self.assertEqual(
+            pc.compute_output_pdf("markdown", pathlib.Path("/tmp/notes.md"), None, None),
+            pathlib.Path("/tmp/notes.pdf"),
+        )
+        self.assertEqual(
+            pc.compute_output_pdf("pdf", pathlib.Path("/tmp/journal.pdf"), None, None),
+            pathlib.Path("/tmp/journal-kobo.pdf"),
+        )
+        self.assertEqual(
+            pc.compute_output_pdf("tex", pathlib.Path("/tmp/paper.tex"), None, None),
+            pathlib.Path("/tmp/paper-kobo.pdf"),
+        )
+        self.assertEqual(
+            pc.compute_output_pdf("archive", pathlib.Path("/tmp/src.tar.gz"), None, None),
+            pathlib.Path("/tmp/src-kobo.pdf"),
+        )
+        self.assertEqual(
+            pc.compute_output_pdf("arxiv", None, ("hep-th/9901001", "hep-th-9901001"), pathlib.Path("/tmp/out")),
+            pathlib.Path("/tmp/out").resolve() / "hep-th-9901001-kobo.pdf",
+        )
+
+
+class TestArchiveExtraction(unittest.TestCase):
+    def test_extract_tar_gz_and_root_detection(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            archive = base / "paper.tar.gz"
+            with tarfile.open(archive, "w:gz") as tf:
+                for name, text in {
+                    "appendix.tex": "\\documentclass{article}\\begin{document}Supp\\end{document}",
+                    "main.tex": "\\documentclass{article}\\begin{document}\\section{Hi}\\bibliography{refs}\\end{document}",
+                }.items():
+                    data = text.encode("utf-8")
+                    info = tarfile.TarInfo(name=name)
+                    info.size = len(data)
+                    tf.addfile(info, io.BytesIO(data))
+
+            extract_dir = base / "out"
+            kind, path = pc.extract_archive_or_eprint(archive, extract_dir)
+            self.assertEqual(kind, "tex_dir")
+            root = pc.find_root_tex(path)
+            self.assertEqual(root.name, "main.tex")
+
+    def test_extract_single_gzip_tex(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            gz = base / "single.gz"
+            gz.write_bytes(gzip.compress(b"\\documentclass{article}\\begin{document}Hello\\end{document}"))
+            kind, path = pc.extract_archive_or_eprint(gz, base / "out")
+            self.assertEqual(kind, "tex_dir")
+            self.assertTrue((path / "main.tex").is_file())
+
+    def test_extract_pdf_only_detection(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            payload = base / "eprint"
+            payload.write_bytes(b"%PDF-1.7\nfake pdf bytes")
+            kind, path = pc.extract_archive_or_eprint(payload, base / "out")
+            self.assertEqual(kind, "pdf")
+            self.assertEqual(path, payload)
+
+    def test_zip_path_traversal_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            zpath = base / "evil.zip"
+            with zipfile.ZipFile(zpath, "w") as zf:
+                zf.writestr("../escape.tex", "bad")
+            with self.assertRaises(pc.ConversionError):
+                pc.extract_archive_or_eprint(zpath, base / "out")
+
+
+class TestTexPreprocessing(unittest.TestCase):
+    def test_eps_conversion_width_clamp_and_bbl_inline(self) -> None:
+        if not shutil.which("gs"):
+            self.skipTest("Ghostscript not installed")
+        with tempfile.TemporaryDirectory() as td:
+            work = pathlib.Path(td)
+            fig_dir = work / "figs"
+            fig_dir.mkdir()
+            eps_file = fig_dir / "box.eps"
+            eps_file.write_text(
+                "%!PS-Adobe-3.0 EPSF-3.0\n"
+                "%%BoundingBox: 0 0 100 60\n"
+                "newpath 10 10 moveto 90 10 lineto 90 50 lineto 10 50 lineto closepath stroke\n"
+                "showpage\n",
+                encoding="utf-8",
+            )
+            bbl_file = work / "paper.bbl"
+            bbl_file.write_text(
+                "\\begin{thebibliography}{1}\\bibitem{k1} Test Ref.\\end{thebibliography}\n",
+                encoding="utf-8",
+            )
+            tex_file = work / "paper.tex"
+            tex_file.write_text(
+                "\\documentclass{article}\n"
+                "\\graphicspath{{figs/}}\n"
+                "\\begin{document}\n"
+                "\\includegraphics[width=6in]{box}\n"
+                "\\bibliography{missing}\n"
+                "\\end{document}\n",
+                encoding="utf-8",
+            )
+
+            prep, res_dirs, bibs = pc.prepare_tex_for_pandoc(tex_file, work)
+            prep_text = prep.read_text(encoding="utf-8")
+            self.assertEqual(bibs, [])
+            self.assertIn("width=\\linewidth", prep_text)
+            self.assertIn(".pdf}", prep_text)
+            self.assertIn("\\section*{References}", prep_text)
+            self.assertIn("\\textbf{[1]} Test Ref.", prep_text)
+            self.assertTrue(any(d.name == "_kobo_eps_pdfs" for d in res_dirs))
+            converted_pdfs = list((work / "_kobo_eps_pdfs").glob("*.pdf"))
+            self.assertEqual(len(converted_pdfs), 1)
+            self.assertGreater(converted_pdfs[0].stat().st_size, 100)
+
+    def test_recursive_input_inlining_and_comment_skip(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            work = pathlib.Path(td)
+            (work / "intro.tex").write_text(
+                "\\section{Intro}\nSee \\cite{k1} for details.\n",
+                encoding="utf-8",
+            )
+            (work / "ignored.tex").write_text(
+                "SHOULD_NOT_APPEAR\n",
+                encoding="utf-8",
+            )
+            root = work / "main.tex"
+            root.write_text(
+                "\\documentclass{article}\n"
+                "\\begin{document}\n"
+                "\\input{intro}\n"
+                "%\\input{ignored}\n"
+                "%\\bibliography{should_ignore}\n"
+                "\\begin{thebibliography}{1}\n"
+                "\\bibitem{k1} Ref One.\n"
+                "\\end{thebibliography}\n"
+                "\\end{document}\n",
+                encoding="utf-8",
+            )
+            prep, _, bibs = pc.prepare_tex_for_pandoc(root, work)
+            prep_text = prep.read_text(encoding="utf-8")
+            self.assertEqual(bibs, [])
+            self.assertIn("See [1] for details.", prep_text)
+            self.assertNotIn("SHOULD_NOT_APPEAR", prep_text)
+            self.assertIn("\\textbf{[1]} Ref One.", prep_text)
+
+
+class TestK2pdfoptAndFallback(unittest.TestCase):
+    def test_k2pdfopt_preset_commands(self) -> None:
+        src = pathlib.Path("/tmp/in.pdf")
+        dst = pathlib.Path("/tmp/in-kobo.pdf")
+        reflow = pc.build_k2pdfopt_cmd(src, dst, "reflow")
+        native = pc.build_k2pdfopt_cmd(src, dst, "native-2col")
+        land = pc.build_k2pdfopt_cmd(src, dst, "landscape")
+        self.assertIn("-wrap+", reflow)
+        self.assertIn("-col", reflow)
+        self.assertIn("-n", native)
+        self.assertIn("-wrap-", native)
+        self.assertIn("-ls", land)
+        self.assertIn("-n", land)
+        for cmd in (reflow, native, land):
+            self.assertIn("-ui-", cmd)
+            self.assertIn("-x", cmd)
+            self.assertIn("1264", cmd)
+            self.assertIn("1680", cmd)
+
+    def test_arxiv_fallback_on_tex_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out_pdf = pathlib.Path(td) / "2301.12345-kobo.pdf"
+            template = REPO_ROOT / "kobo-libra.typ"
+
+            def fake_download(url: str, dest: pathlib.Path, timeout: int = 60) -> pathlib.Path:
+                if "e-print" in url:
+                    dest.write_bytes(b"\\documentclass{article}\\begin{document}bad\\end{document}")
+                else:
+                    dest.write_bytes(b"%PDF-1.7\nfallback pdf")
+                return dest
+
+            with mock.patch.object(pc, "download_url", side_effect=fake_download), \
+                 mock.patch.object(pc, "convert_tex_directory", side_effect=pc.ConversionError("pandoc boom")), \
+                 mock.patch.object(pc, "run_k2pdfopt") as mock_k2:
+                pc.convert_arxiv("2301.12345", out_pdf, template, preset="reflow", save_md=False, no_fallback=False)
+                mock_k2.assert_called_once()
+
+            with mock.patch.object(pc, "download_url", side_effect=fake_download), \
+                 mock.patch.object(pc, "convert_tex_directory", side_effect=pc.ConversionError("pandoc boom")), \
+                 mock.patch.object(pc, "run_k2pdfopt") as mock_k2:
+                with self.assertRaises(pc.ConversionError):
+                    pc.convert_arxiv("2301.12345", out_pdf, template, preset="reflow", save_md=False, no_fallback=True)
+                mock_k2.assert_not_called()
+
+
+class TestSamplePaperIntegration(unittest.TestCase):
+    def test_sample_paper_tex_with_save_md(self) -> None:
+        pc.ensure_local_bin_on_path()
+        if not (shutil.which("pandoc") and shutil.which("typst")):
+            self.skipTest("pandoc/typst not installed")
+        sample_tex = REPO_ROOT / "tests" / "sample-paper.tex"
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = pathlib.Path(td)
+            out_pdf = pc.convert_one(
+                str(sample_tex),
+                template_path=REPO_ROOT / "kobo-libra.typ",
+                preset="reflow",
+                out_dir=out_dir,
+                save_md=True,
+                no_fallback=True,
+            )
+            out_md = out_pdf.with_suffix(".md")
+            self.assertTrue(out_pdf.is_file())
+            self.assertTrue(out_md.is_file())
+            self.assertEqual(out_pdf.name, "sample-paper-kobo.pdf")
+            self.assertGreater(out_pdf.stat().st_size, 10_000)
+            self.assertIn("Hankel", out_md.read_text(encoding="utf-8"))
+
+
+if __name__ == "__main__":
+    unittest.main()
