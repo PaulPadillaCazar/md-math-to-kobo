@@ -48,14 +48,17 @@ INCLUDE_GRAPHICS_RE = re.compile(
     r"(\\includegraphics(?:\s*\*)?)(?:\[([^\]]*)\])?\{([^{}]+)\}"
 )
 WIDTH_OPTION_RE = re.compile(r"(width\s*=\s*)([0-9]*\.?[0-9]+)\s*(mm|cm|in|pt|bp)")
-BIB_CMD_RE = re.compile(r"^[ \t]*\\bibliography\s*\{([^{}]+)\}", re.MULTILINE)
+BIB_CMD_RE = re.compile(r"^[ \t]*\\bibliography\s*\{([^{}]+)\}(?:\s*\{\})?", re.MULTILINE)
 ADDBIB_CMD_RE = re.compile(r"^[ \t]*\\addbibresource(?:\[[^\]]*\])?\s*\{([^{}]+)\}", re.MULTILINE)
 INPUT_CMD_RE = re.compile(r"\\(?:input|include)\s*\{([^{}]+)\}")
 THEBIB_RE = re.compile(r"\\begin\{thebibliography\}\s*(?:\{[^{}]*\})?(.*?)\\end\{thebibliography\}", re.DOTALL)
 BIBITEM_RE = re.compile(r"\\bibitem(?:\[([^\]]*)\])?\s*\{([^{}]+)\}")
-CITE_CMD_RE = re.compile(r"\\(?:cite|citep|citet|citealp|citealt|Cite|Citep|Citet)(?:\s*\*)?(?:\[[^\]]*\])?(?:\[[^\]]*\])?\s*\{([^{}]+)\}")
+CITE_CMD_RE = re.compile(
+    r"\\(?:cite|citep|citet|citealp|citealt|Cite|Citep|Citet)(?:\s*\*)?(?:\[([^\]]*)\])?(?:\[([^\]]*)\])?\s*\{([^{}]+)\}"
+)
 EQNARRAY_RE = re.compile(r"\\begin\{eqnarray(\*?)\}(.*?)\\end\{eqnarray\1\}", re.DOTALL)
 EQNARRAY_ALIGN_RE = re.compile(r"&\s*([=<>]|\\[A-Za-z]+)\s*&")
+ALIGN_ENV_RE = re.compile(r"\\begin\{(align|gather|flalign|alignat)\}(.*?)\\end\{\1\}", re.DOTALL)
 RM_BRACE_RE = re.compile(r"\\rm\s*\{")
 MATH_ENV_RE = re.compile(
     r"(\\begin\{(?:equation|align|alignat|gather|multline|flalign)\*?\}.*?\\end\{(?:equation|align|alignat|gather|multline|flalign)\*?\})"
@@ -68,6 +71,8 @@ LEGACY_BF_RE = re.compile(r"\{\\bf\s+([^{}]+)\}")
 LEGACY_RM_RE = re.compile(r"\{\\rm\s+([^{}]+)\}")
 LEGACY_IT_RE = re.compile(r"\{\\it\s+([^{}]+)\}")
 LEGACY_CAL_RE = re.compile(r"\{\\cal\s+([^{}]+)\}")
+SECTION_CMD_RE = re.compile(r"\\((?:sub){0,2}section|(?:sub)?paragraph)(\*?)")
+NESTED_MATH_ENVS = {"array", "matrix", "bmatrix", "pmatrix", "vmatrix", "Vmatrix", "Bmatrix", "smallmatrix", "cases", "split", "aligned", "gathered", "alignedat", "subarray"}
 
 NEGATIVE_TEX_NAME_TOKENS = ("supp", "supplement", "appendix", "response", "rebuttal", "slides", "beamer")
 PREFERRED_TEX_NAMES = ("main.tex", "paper.tex", "ms.tex", "article.tex", "manuscript.tex")
@@ -405,6 +410,387 @@ def _clamp_includegraphics_opts(opts: str) -> str:
     return WIDTH_OPTION_RE.sub(repl, opts)
 
 
+def _find_matching_brace(text: str, open_pos: int) -> int:
+    """Return index of matching '}' for '{' at open_pos, or -1 if unbalanced."""
+    depth = 0
+    i = open_pos
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+
+def _strip_tex_comments_multiline(text: str) -> str:
+    """Strip unescaped '%' comments line-by-line (preserving newlines)."""
+    out = []
+    for ln in text.splitlines(keepends=True):
+        code = _strip_tex_comment(ln)
+        if ln.endswith("\n") and not code.endswith("\n"):
+            out.append(code + "\n")
+        else:
+            out.append(code)
+    return "".join(out)
+
+
+def _hoist_section_labels(content: str) -> str:
+    """Move any \\label{...} placed inside \\section{...}/\\subsection{...}/... right after '}'."""
+    out: list[str] = []
+    pos = 0
+    n = len(content)
+    while pos < n:
+        m = SECTION_CMD_RE.search(content, pos)
+        if not m:
+            out.append(content[pos:])
+            break
+        # Skip if inside a comment on the current line
+        line_start = content.rfind("\n", 0, m.start()) + 1
+        line_prefix = content[line_start : m.start()]
+        if _strip_tex_comment(line_prefix) != line_prefix:
+            out.append(content[pos : m.end()])
+            pos = m.end()
+            continue
+
+        out.append(content[pos : m.end()])
+        i = m.end()
+        # Skip whitespace
+        while i < n and content[i] in " \t\r\n":
+            out.append(content[i])
+            i += 1
+        # Optional [short title]
+        if i < n and content[i] == "[":
+            depth = 0
+            opt_start = i
+            while i < n:
+                ch = content[i]
+                if ch == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if ch == "[":
+                    depth += 1
+                elif ch == "]":
+                    depth -= 1
+                    if depth == 0:
+                        i += 1
+                        break
+                i += 1
+            out.append(content[opt_start:i])
+            while i < n and content[i] in " \t\r\n":
+                out.append(content[i])
+                i += 1
+
+        if i < n and content[i] == "{":
+            close_idx = _find_matching_brace(content, i)
+            if close_idx != -1:
+                inner = content[i + 1 : close_idx]
+                if "\\label{" in inner:
+                    labels = re.findall(r"\\label\{([^{}]+)\}", inner)
+                    cleaned_inner = re.sub(r"\\label\{[^{}]+\}\s*", "", inner).strip()
+                    hoisted = "".join(f"\\label{{{lbl.strip()}}}" for lbl in labels)
+                    out.append(f"{{{cleaned_inner}}}{hoisted}")
+                    pos = close_idx + 1
+                    continue
+        pos = i
+    return "".join(out)
+
+
+def _preserve_inline_abstract_order(content: str) -> str:
+    """Keep Title/Author before Abstract when a paper omits \\maketitle and uses inline \\begin{center}."""
+    m_doc = re.search(r"\\begin\{document\}", content)
+    m_abs = re.search(r"\\begin\{abstract\}(.*?)\\end\{abstract\}", content, re.DOTALL)
+    if not m_doc or not m_abs or m_abs.start() < m_doc.end():
+        return content
+
+    between = content[m_doc.end() : m_abs.start()]
+    between_nocomments = _strip_tex_comments_multiline(between).strip()
+    if not between_nocomments or "\\maketitle" in between_nocomments:
+        return content
+
+    # Try cleanly promoting a leading \begin{center} ... {\Large \bf Title} ... \end{center}
+    # into native \title{...} / \author{...} / \maketitle so kobo-libra.typ's header block
+    # renders Title -> Authors -> Abstract in exact order (and --save-md gets clean YAML metadata!).
+    m_center = re.search(r"\\begin\{center\}(.*?)\\end\{center\}", between_nocomments, re.DOTALL)
+    if m_center:
+        cbody = m_center.group(1).strip()
+        # Look for the first braced title block starting with \Large, \LARGE, \huge, or \large \bf
+        m_size = re.search(r"\{\s*\\(?:Huge|huge|LARGE|Large|large)\s*(?:\\bf(?:series)?|\\bfseries)?\s*", cbody)
+        if m_size and "\\bf" in m_size.group(0):
+            close_idx = _find_matching_brace(cbody, m_size.start())
+            if close_idx != -1:
+                raw_title = cbody[m_size.end() : close_idx]
+                raw_title = re.sub(r"\\par\b", " ", raw_title).strip()
+                rest = (cbody[: m_size.start()] + "\n" + cbody[close_idx + 1 :]).strip()
+                rest = re.sub(r"\\vspace\*?\{[^{}]*\}", "", rest)
+                # Strip outer \large / \sl wrappers inside author lines cleanly
+                rest = re.sub(r"\{\s*\\large\s+([^{}]*?)(?:\\par\b)?\s*\}", r"\1 \\\\", rest)
+                rest = re.sub(r"\{\s*\\sl\s+([^{}]*?)\s*\}", r"\\textit{\1}", rest)
+                rest = re.sub(r"\\par\b", "", rest)
+                rest = re.sub(r"(\\\\\s*)+", r"\\\\ ", rest).strip()
+                rest = re.sub(r"^\\\\\s*|\s*\\\\$", "", rest).strip()
+
+                # Remove existing preamble \title/\author if empty/commented; inject before \begin{document}
+                preamble = content[: m_doc.start()]
+                has_real_title = bool(re.search(r"^[ \t]*\\title\s*\{", preamble, re.MULTILINE))
+                if not has_real_title:
+                    meta_inject = f"\n\\title{{{raw_title}}}\n"
+                    if rest:
+                        meta_inject += f"\\author{{{rest}}}\n"
+                    meta_inject += "\\date{}\n"
+                    # Replace the \begin{center}...\end{center} block with \maketitle
+                    doc_part = content[m_doc.start() : m_abs.start()]
+                    doc_part_new = re.sub(
+                        r"\\begin\{center\}.*?\\end\{center\}",
+                        r"\\maketitle",
+                        doc_part,
+                        count=1,
+                        flags=re.DOTALL,
+                    )
+                    return preamble + meta_inject + doc_part_new + content[m_abs.start() :]
+
+    # Fallback: render abstract in place in the body instead of letting Pandoc hoist it above the title.
+    abs_body = m_abs.group(1).strip()
+    inline_abs = (
+        "\n\\par\\medskip\\noindent\\rule{\\linewidth}{0.4pt}\\par\n"
+        f"\\noindent\\textbf{{Abstract}}\\quad {abs_body}\n"
+        "\\par\\noindent\\rule{\\linewidth}{0.4pt}\\par\\medskip\n"
+    )
+    return content[: m_abs.start()] + inline_abs + content[m_abs.end() :]
+
+
+def _split_top_level_tex_rows(body: str) -> list[str]:
+    """Split a math environment body on top-level '\\\\', preserving braces and nested envs."""
+    rows: list[str] = []
+    start = 0
+    brace_depth = 0
+    env_depth = 0
+    i = 0
+    n = len(body)
+    while i < n:
+        if body.startswith("\\begin{", i):
+            close = body.find("}", i + 7)
+            if close != -1:
+                env_name = body[i + 7 : close].strip().rstrip("*")
+                if env_name in NESTED_MATH_ENVS:
+                    env_depth += 1
+                i = close + 1
+                continue
+        if body.startswith("\\end{", i):
+            close = body.find("}", i + 5)
+            if close != -1:
+                env_name = body[i + 5 : close].strip().rstrip("*")
+                if env_name in NESTED_MATH_ENVS and env_depth > 0:
+                    env_depth -= 1
+                i = close + 1
+                continue
+        ch = body[i]
+        if ch == "{":
+            brace_depth += 1
+        elif ch == "}":
+            if brace_depth > 0:
+                brace_depth -= 1
+        elif ch == "\\" and i + 1 < n:
+            if body[i + 1] == "\\" and brace_depth == 0 and env_depth == 0:
+                rows.append(body[start:i])
+                i += 2
+                # Skip optional \\[4pt] spacing argument
+                while i < n and body[i] in " \t":
+                    i += 1
+                if i < n and body[i] == "[":
+                    end_opt = body.find("]", i + 1)
+                    if end_opt != -1:
+                        i = end_opt + 1
+                start = i
+                continue
+            i += 2
+            continue
+        i += 1
+    rows.append(body[start:])
+    return rows
+
+
+def _strip_top_level_ampersands(row: str) -> str:
+    """Remove top-level '&' alignment tabs while keeping '&' inside nested matrix/array/cases."""
+    out: list[str] = []
+    brace_depth = 0
+    env_depth = 0
+    i = 0
+    n = len(row)
+    while i < n:
+        if row.startswith("\\begin{", i):
+            close = row.find("}", i + 7)
+            if close != -1:
+                env_name = row[i + 7 : close].strip().rstrip("*")
+                if env_name in NESTED_MATH_ENVS:
+                    env_depth += 1
+                out.append(row[i : close + 1])
+                i = close + 1
+                continue
+        if row.startswith("\\end{", i):
+            close = row.find("}", i + 5)
+            if close != -1:
+                env_name = row[i + 5 : close].strip().rstrip("*")
+                if env_name in NESTED_MATH_ENVS and env_depth > 0:
+                    env_depth -= 1
+                out.append(row[i : close + 1])
+                i = close + 1
+                continue
+        ch = row[i]
+        if ch == "{":
+            brace_depth += 1
+            out.append(ch)
+        elif ch == "}":
+            if brace_depth > 0:
+                brace_depth -= 1
+            out.append(ch)
+        elif ch == "\\" and i + 1 < n:
+            out.append(row[i : i + 2])
+            i += 2
+            continue
+        elif ch == "&" and brace_depth == 0 and env_depth == 0:
+            out.append(" ")
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _split_multilabel_align(content: str) -> str:
+    """Split non-starred align/gather blocks with >=2 labels (or single label + \\nonumber rows)
+    into separate equation environments so each labeled line keeps its exact equation number."""
+    def repl(match: re.Match[str]) -> str:
+        body = match.group(2)
+        labels = re.findall(r"\\label\{[^{}]+\}", body)
+        has_nn = bool(re.search(r"\\(?:nonumber|notag)\b", body))
+        if len(labels) < 2 and not (len(labels) == 1 and has_nn):
+            return match.group(0)
+
+        raw_rows = _split_top_level_tex_rows(body)
+        if len(raw_rows) < 2:
+            return match.group(0)
+
+        # Safety check: every non-empty row must have balanced \left and \right
+        cleaned_rows: list[str] = []
+        for r in raw_rows:
+            rs = r.strip()
+            if not rs:
+                continue
+            n_left = len(re.findall(r"\\left\b", rs))
+            n_right = len(re.findall(r"\\right\b", rs))
+            if n_left != n_right:
+                return match.group(0)
+            cleaned_rows.append(rs)
+
+        emitted: list[str] = []
+        for rs in cleaned_rows:
+            has_lbl = "\\label{" in rs
+            unnumbered = bool(re.search(r"\\(?:nonumber|notag)\b", rs))
+            rs = re.sub(r"\\(?:nonumber|notag)\b", "", rs)
+            rs = _strip_top_level_ampersands(rs).strip()
+            if not rs:
+                continue
+            env = "equation*" if (unnumbered and not has_lbl) else "equation"
+            emitted.append(f"\\begin{{{env}}}\n{rs}\n\\end{{{env}}}")
+
+        if not emitted:
+            return match.group(0)
+        return "\n".join(emitted)
+
+    return ALIGN_ENV_RE.sub(repl, content)
+
+
+def _mark_unnumbered_equations(content: str) -> str:
+    """Wrap explicitly unnumbered display equations with KOBOUNNUMSTART/END sentinels
+    so Typst suppresses numbering and does NOT increment the equation counter."""
+    def wrap(seg: str) -> str:
+        # Use single spaces (no blank lines!) so unnumbered equations inside macro args
+        # like \Example{...}{...} do not break Pandoc's LaTeX macro parser.
+        return f" KOBOUNNUMSTART {seg} KOBOUNNUMEND "
+
+    def repl(match: re.Match[str]) -> str:
+        seg = match.group(0)
+        # Starred environments (equation*, align*, gather*, flalign*, alignat*, multline*)
+        if re.match(r"\\begin\{(?:equation|align|alignat|gather|multline|flalign)\*\}", seg):
+            return wrap(seg)
+        # \[ ... \] and $$ ... $$
+        if seg.startswith("\\[") or seg.startswith("$$"):
+            return wrap(seg)
+        # Unlabeled non-starred environment with explicit \nonumber or \notag
+        if "\\label{" not in seg and re.search(r"\\(?:nonumber|notag)\b", seg):
+            seg_clean = re.sub(r"\\(?:nonumber|notag)\b", "", seg)
+            return wrap(seg_clean)
+        return seg
+
+    return MATH_ENV_RE.sub(repl, content)
+
+
+def _upgrade_acknowledgements_and_spacers(content: str) -> str:
+    """Convert standalone '\\noindent {\\bf Acknowledgements}' lines into \\section*{...}
+    and strip dummy '$ \\ $' spacer lines."""
+    m_doc = re.search(r"\\begin\{document\}", content)
+    if not m_doc:
+        return content
+    head = content[: m_doc.end()]
+    body = content[m_doc.end() :]
+
+    # Remove dummy empty math spacer lines like `$ \ $`
+    body = re.sub(r"^[ \t]*\$[ \t]*\\[ \t]*\$[ \t]*$", "", body, flags=re.MULTILINE)
+
+    # Upgrade standalone bold unnumbered section labels (Acknowledgements, Funding, etc.)
+    ack_re = re.compile(
+        r"^[ \t]*(?:\\noindent[ \t]*)?\{\s*(?:\\bf(?:series)?|\\bfseries)\s*"
+        r"(Acknowledge?ments?|Funding|Conflicts? of Interest|Data Availability|Author Contributions)\s*\}"
+        r"[ \t]*(?:\\[ \t]*)*",
+        re.MULTILINE | re.IGNORECASE,
+    )
+    body = ack_re.sub(lambda m: f"\n\n\\section*{{{m.group(1).strip()}}}\n\n", body)
+    return head + body
+
+
+def _load_bib_key_map(bib_files: list[pathlib.Path]) -> dict[str, str]:
+    """Map lowercased BibTeX entry key -> exact key from .bib files."""
+    mapping: dict[str, str] = {}
+    entry_re = re.compile(r"@[A-Za-z]+\s*\{\s*([^,\s]+)\s*,")
+    for bf in bib_files:
+        try:
+            text = bf.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        for ln in text.splitlines():
+            stripped = ln.lstrip()
+            if stripped.startswith("%"):
+                continue
+            m = entry_re.match(stripped)
+            if m:
+                exact = m.group(1).strip()
+                mapping.setdefault(exact.lower(), exact)
+    return mapping
+
+
+def _format_cite_command(cm: re.Match[str], key_to_label: dict[str, str], key_to_label_ci: dict[str, str]) -> str:
+    opt1 = (cm.group(1) or "").strip()
+    opt2 = (cm.group(2) or "").strip()
+    raw_keys = [k.strip() for k in cm.group(3).split(",") if k.strip()]
+    labels = [key_to_label.get(k) or key_to_label_ci.get(k.lower()) or k for k in raw_keys]
+    if not labels:
+        return cm.group(0)
+    # Standard LaTeX \cite[post]{key} or \citep[pre][post]{key}
+    pre = opt1 if opt2 else ""
+    post = opt2 if opt2 else opt1
+    joined = ", ".join(labels)
+    if pre:
+        joined = f"{pre} {joined}"
+    if post:
+        joined = f"{joined}, {post}"
+    return "[" + joined + "]"
 def _strip_tex_comment(line: str) -> str:
     """Return the portion of a LaTeX line before the first unescaped '%'."""
     i = 0
@@ -493,6 +879,19 @@ def prepare_tex_for_pandoc(
         allowed_root=work_dir.resolve(),
         seen={root_tex.resolve()},
     )
+    # Hoist \label{...} out of \section{\label{...} Title} so headings parse cleanly
+    content = _hoist_section_labels(content)
+
+    # Strip full-line/inline TeX comments early (preserving escaped '\%') so commented-out
+    # equations/bibliographies are never rewritten or wrapped by downstream regexes.
+    content = _strip_tex_comments_multiline(content)
+
+    # Upgrade standalone \noindent {\bf Acknowledgements} lines & strip dummy `$ \ $` spacers
+    content = _upgrade_acknowledgements_and_spacers(content)
+
+    # Preserve Title/Author before Abstract when a paper omits \maketitle
+    content = _preserve_inline_abstract_order(content)
+
     search_dirs = _extract_graphics_dirs(content, tex_dir)
     if work_dir.resolve() not in search_dirs:
         search_dirs.append(work_dir.resolve())
@@ -555,36 +954,61 @@ def prepare_tex_for_pandoc(
     if eps_out_dir.is_dir() and eps_out_dir not in search_dirs:
         search_dirs.append(eps_out_dir)
 
-    # Collect existing .bib files or inline .bbl bibliography if no .bib exists
+    # Collect existing .bib files and matching .bbl file.
+    # Prefer compiled .bbl when present alongside \bibliography{...} because it matches the
+    # original paper's exact compiled citation order, keys (e.g. Klein vs KLein), and style.
     bib_files: list[pathlib.Path] = []
-    for m in BIB_CMD_RE.finditer(content):
-        for name in m.group(1).split(","):
-            entry = name.strip()
+    bbl_candidate: pathlib.Path | None = None
+    same_stem_bbl = root_tex.with_suffix(".bbl")
+    if same_stem_bbl.is_file():
+        bbl_candidate = same_stem_bbl
+    else:
+        all_bbls = sorted(work_dir.rglob("*.bbl"))
+        if len(all_bbls) == 1:
+            bbl_candidate = all_bbls[0]
+
+    has_bib_cmd = bool(BIB_CMD_RE.search(content))
+    if has_bib_cmd and bbl_candidate is not None:
+        bbl_text = bbl_candidate.read_text(encoding="utf-8", errors="ignore")
+        content = BIB_CMD_RE.sub(lambda _: bbl_text, content, count=1)
+    else:
+        for m in BIB_CMD_RE.finditer(content):
+            for name in m.group(1).split(","):
+                entry = name.strip()
+                if not entry:
+                    continue
+                cand = tex_dir / (entry if entry.lower().endswith(".bib") else f"{entry}.bib")
+                if cand.is_file() and cand.resolve() not in bib_files:
+                    bib_files.append(cand.resolve())
+        for m in ADDBIB_CMD_RE.finditer(content):
+            entry = m.group(1).strip()
             if not entry:
                 continue
             cand = tex_dir / (entry if entry.lower().endswith(".bib") else f"{entry}.bib")
             if cand.is_file() and cand.resolve() not in bib_files:
                 bib_files.append(cand.resolve())
-    for m in ADDBIB_CMD_RE.finditer(content):
-        entry = m.group(1).strip()
-        if not entry:
-            continue
-        cand = tex_dir / (entry if entry.lower().endswith(".bib") else f"{entry}.bib")
-        if cand.is_file() and cand.resolve() not in bib_files:
-            bib_files.append(cand.resolve())
 
-    if not bib_files and BIB_CMD_RE.search(content):
-        bbl_candidate: pathlib.Path | None = None
-        same_stem_bbl = root_tex.with_suffix(".bbl")
-        if same_stem_bbl.is_file():
-            bbl_candidate = same_stem_bbl
-        else:
-            all_bbls = sorted(work_dir.rglob("*.bbl"))
-            if len(all_bbls) == 1:
-                bbl_candidate = all_bbls[0]
-        if bbl_candidate is not None:
-            bbl_text = bbl_candidate.read_text(encoding="utf-8", errors="ignore")
-            content = BIB_CMD_RE.sub(lambda _: bbl_text, content, count=1)
+        # Case-insensitive key normalization for Pandoc --citeproc (BibTeX is case-insensitive)
+        if bib_files:
+            ci_map = _load_bib_key_map(bib_files)
+            if ci_map:
+                def _normalize_cite_case(cm: re.Match[str]) -> str:
+                    opt1 = cm.group(1)
+                    opt2 = cm.group(2)
+                    raw_keys = [k.strip() for k in cm.group(3).split(",") if k.strip()]
+                    norm_keys = [ci_map.get(k.lower(), k) for k in raw_keys]
+                    opts = ""
+                    if opt1 is not None:
+                        opts += f"[{opt1}]"
+                    if opt2 is not None:
+                        opts += f"[{opt2}]"
+                    cmd_head = cm.group(0).split("{", 1)[0]
+                    # Rebuild preserving original command name and optional brackets
+                    prefix = re.match(r"\\[A-Za-z]+\s*\*?", cmd_head)
+                    head = prefix.group(0) if prefix else "\\cite"
+                    return f"{head}{opts}{{{', '.join(norm_keys)}}}"
+
+                content = CITE_CMD_RE.sub(_normalize_cite_case, content)
 
     # When no .bib file is used for --citeproc, convert \begin{thebibliography} + \cite{...}
     # into clean numbered References and bracketed citations so Pandoc->Typst has no dangling @labels.
@@ -595,15 +1019,19 @@ def prepare_tex_for_pandoc(
             parts = list(BIBITEM_RE.finditer(body))
             if parts:
                 key_to_label: dict[str, str] = {}
+                key_to_label_ci: dict[str, str] = {}
                 rendered_items: list[str] = []
                 for idx, m in enumerate(parts, start=1):
                     opt_label = (m.group(1) or "").strip()
                     key = m.group(2).strip()
                     label = opt_label if opt_label else str(idx)
                     key_to_label[key] = label
+                    key_to_label_ci.setdefault(key.lower(), label)
                     start = m.end()
                     end = parts[idx].start() if idx < len(parts) else len(body)
                     entry_text = body[start:end].strip()
+                    entry_text = re.sub(r"\\newblock\b", " ", entry_text)
+                    entry_text = re.sub(r"[ \t]+", " ", entry_text)
                     rendered_items.append(f"\\noindent\\textbf{{[{label}]}} {entry_text}\n")
 
                 ref_section = (
@@ -613,14 +1041,10 @@ def prepare_tex_for_pandoc(
                 )
                 content = content[: bib_match.start()] + ref_section + content[bib_match.end() :]
 
-                def replace_cite(cm: re.Match[str]) -> str:
-                    raw_keys = [k.strip() for k in cm.group(1).split(",") if k.strip()]
-                    labels = [key_to_label.get(k, k) for k in raw_keys]
-                    if not labels:
-                        return cm.group(0)
-                    return "[" + ", ".join(labels) + "]"
-
-                content = CITE_CMD_RE.sub(replace_cite, content)
+                content = CITE_CMD_RE.sub(
+                    lambda cm: _format_cite_command(cm, key_to_label, key_to_label_ci),
+                    content,
+                )
 
     # Normalize legacy LaTeX 2.09 math constructs that trip up Pandoc's texmath parser:
     # 1. \begin{eqnarray}...\end{eqnarray} with 3-column &=& alignment -> \begin{align} with &=
@@ -630,6 +1054,10 @@ def prepare_tex_for_pandoc(
         return f"\\begin{{align{star}}}{body}\\end{{align{star}}}"
 
     content = EQNARRAY_RE.sub(_convert_eqnarray, content)
+
+    # 2. Split multi-label align/gather blocks into individually numbered equations so
+    #    every \label{eq:...} gets its own Typst equation number and reference target.
+    content = _split_multilabel_align(content)
 
     # 2. Inside math spans/environments, upgrade legacy TeX font switches ({\bf x}, {\rm for}, {\it x}, {\cal A})
     #    and strip \nonumber inside single-line \begin{equation} so Pandoc's texmath parses them cleanly.
@@ -644,11 +1072,18 @@ def prepare_tex_for_pandoc(
             seg = LEGACY_RM_RE.sub(r"{\\mathrm{\1}}", seg)
             seg = LEGACY_IT_RE.sub(r"{\\mathit{\1}}", seg)
             seg = LEGACY_CAL_RE.sub(r"{\\mathcal{\1}}", seg)
-        if seg.startswith("\\begin{equation"):
+        if seg.startswith("\\begin{equation") and "\\label{" in seg:
             seg = re.sub(r"\\nonumber\b", "", seg)
+        # Upgrade common bare operators to upright \operatorname{...}
+        seg = re.sub(r"(?<![\\A-Za-z])(sign|diag)\s*\(", r"\\operatorname{\1}(", seg)
+        seg = re.sub(r"\\sum_\{all\s+", r"\\sum_{\\mathrm{all}\\ ", seg)
         return seg
 
     content = MATH_ENV_RE.sub(_clean_math_span, content)
+
+    # 3. Tag explicitly unnumbered display equations so Typst renders them without numbers
+    #    and preserves exact numbering for labeled equations.
+    content = _mark_unnumbered_equations(content)
 
     prep_tex = tex_dir / "_kobo_prep.tex"
     prep_tex.write_text(content, encoding="utf-8")
@@ -680,6 +1115,236 @@ def compile_markdown_with_pandoc(
         raise ConversionError(f"Failed converting '{md_path}':\n{_format_subprocess_error(res)}")
 
 
+def _rewrite_nested_subfigures(body_part: str) -> str:
+    """Convert Pandoc nested #figure([#figure(...)...]) groups into kobo-subfig groups
+    so outer figures count 1, 2, 3... and subfigures count 1a, 1b, 2a, 2b..."""
+    out: list[str] = []
+    pos = 0
+    marker = "#figure("
+    while True:
+        idx = body_part.find(marker, pos)
+        if idx == -1:
+            out.append(body_part[pos:])
+            break
+        # Find matching ')' for this #figure(...)
+        i = idx + len(marker)
+        paren = 1
+        in_str = False
+        while i < len(body_part) and paren > 0:
+            ch = body_part[i]
+            if ch == "\\" and i + 1 < len(body_part):
+                i += 2
+                continue
+            if ch == '"':
+                in_str = not in_str
+            elif not in_str:
+                if ch == "(":
+                    paren += 1
+                elif ch == ")":
+                    paren -= 1
+            i += 1
+        if paren != 0:
+            out.append(body_part[pos : idx + len(marker)])
+            pos = idx + len(marker)
+            continue
+
+        outer_block = body_part[idx:i]
+        # Check if this outer #figure contains at least one nested #figure(
+        inner_idx = outer_block.find("#figure(", len(marker))
+        if inner_idx == -1:
+            out.append(body_part[pos:i])
+            pos = i
+            continue
+
+        # Rewrite every nested #figure( ... ) inside outer_block to include kind: "kobo-subfig"
+        rebuilt = outer_block[: len(marker)]
+        j = len(marker)
+        while j < len(outer_block):
+            sub_start = outer_block.find("#figure(", j)
+            if sub_start == -1:
+                rebuilt += outer_block[j:]
+                break
+            rebuilt += outer_block[j:sub_start]
+            # Find matching ')' of inner #figure(
+            k = sub_start + len("#figure(")
+            sp = 1
+            s_in_str = False
+            while k < len(outer_block) and sp > 0:
+                ch = outer_block[k]
+                if ch == "\\" and k + 1 < len(outer_block):
+                    k += 2
+                    continue
+                if ch == '"':
+                    s_in_str = not s_in_str
+                elif not s_in_str:
+                    if ch == "(":
+                        sp += 1
+                    elif ch == ")":
+                        sp -= 1
+                k += 1
+            inner_fig = outer_block[sub_start:k]
+            if 'kind: "kobo-subfig"' not in inner_fig and "kind:" not in inner_fig[-40:]:
+                inner_fig = inner_fig[:-1].rstrip() + ',\n    kind: "kobo-subfig",\n  )'
+            rebuilt += inner_fig
+            j = k
+
+        # Reset subfigure counter right before the outer group, and make the outer group breakable
+        # so multi-subfigure groups never overflow off the bottom of a 142.2mm page.
+        out.append(body_part[pos:idx])
+        out.append('#counter(figure.where(kind: "kobo-subfig")).update(0)\n')
+        out.append('#block(breakable: true)[\n')
+        out.append('#show figure.where(kind: image): set block(breakable: true)\n')
+        out.append(rebuilt)
+        out.append('\n]')
+        pos = i
+
+    return "".join(out)
+
+
+def _find_matching_bracket(text: str, open_pos: int) -> int:
+    """Return index of matching ']' for '[' at open_pos, or -1 if unbalanced."""
+    depth = 0
+    i = open_pos
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+
+def _unwrap_all_emph_blocks(text: str) -> str:
+    """Unwrap every `#emph[...]` in text (used for Example bodies originally set in \\rm).
+    Preserves short inline `#emph[word]` inside prose only when NOT wrapping a whole paragraph."""
+    out: list[str] = []
+    pos = 0
+    marker = "#emph["
+    while True:
+        idx = text.find(marker, pos)
+        if idx == -1:
+            out.append(text[pos:])
+            break
+        open_idx = idx + len("#emph")
+        close_idx = _find_matching_bracket(text, open_idx)
+        if close_idx == -1:
+            out.append(text[pos : idx + len(marker)])
+            pos = idx + len(marker)
+            continue
+        inner = text[open_idx + 1 : close_idx]
+        # Only unwrap paragraph-level #emph[...] (starts at line start or wraps >= 40 chars / math / newline)
+        line_start = text.rfind("\n", 0, idx) + 1
+        at_para_start = text[line_start:idx].strip() == ""
+        if at_para_start or "\n" in inner or len(inner) >= 60 or "$ " in inner:
+            out.append(text[pos:idx])
+            out.append(_unwrap_all_emph_blocks(inner))
+            pos = close_idx + 1
+        else:
+            out.append(text[pos : close_idx + 1])
+            pos = close_idx + 1
+    return "".join(out)
+
+
+def _rewrite_example_blocks(body_part: str) -> str:
+    """Fix `#block[#strong[Example N]. #emph[#strong[: Title.] body] ...]` -> upright roman block
+    with crisp `#strong[Example N: Title.]` header (no double `. :`) across ALL paragraphs."""
+    # First normalize the header `#strong[Example N]. #emph[#strong[: Title.]` -> `#strong[Example N: Title.]`
+    # and unwrap EVERY paragraph-level `#emph[...]` inside the entire enclosing `#block[...]`.
+    out: list[str] = []
+    pos = 0
+    pat = re.compile(r"#strong\[Example\s+([0-9A-Za-z.\-]+)\]\.\s*#emph\[#strong\[:\s*([^\]]+)\]\s*")
+    while True:
+        m = pat.search(body_part, pos)
+        if not m:
+            out.append(body_part[pos:])
+            break
+        # Walk backwards to find the enclosing `#block[` if present right before `#strong[Example`
+        block_start = body_part.rfind("#block[", pos, m.start())
+        if block_start != -1 and body_part[block_start + len("#block[") : m.start()].strip() == "":
+            block_close = _find_matching_bracket(body_part, block_start + len("#block"))
+        else:
+            block_close = -1
+
+        ex_num = m.group(1).strip()
+        ex_title = m.group(2).strip()
+
+        if block_close != -1:
+            # First unwrap the initial #emph[...] directly after `#strong[Example N].`
+            emph_abs_open = m.start() + m.group(0).find("#emph[") + len("#emph")
+            first_close = _find_matching_bracket(body_part, emph_abs_open)
+            if first_close != -1 and first_close <= block_close:
+                first_body = body_part[m.end() : first_close]
+                tail_body = body_part[first_close + 1 : block_close]
+                combined = f"#strong[Example {ex_num}: {ex_title}] {first_body}{tail_body}"
+            else:
+                combined = f"#strong[Example {ex_num}: {ex_title}] {body_part[m.end() : block_close]}"
+            combined = _unwrap_all_emph_blocks(combined)
+            out.append(body_part[pos:block_start])
+            out.append(f"#block[{combined}]")
+            pos = block_close + 1
+            continue
+
+        # Fallback if no enclosing #block[
+        out.append(body_part[pos : m.start()])
+        emph_abs_open = m.start() + m.group(0).find("#emph[") + len("#emph")
+        close_idx = _find_matching_bracket(body_part, emph_abs_open)
+        if close_idx == -1:
+            out.append(body_part[m.start() : m.end()])
+            pos = m.end()
+            continue
+        inner_body = body_part[m.end() : close_idx]
+        out.append(f"#strong[Example {ex_num}: {ex_title}] {inner_body}")
+        pos = close_idx + 1
+    return "".join(out)
+
+
+def _postprocess_header_metadata(header_part: str) -> str:
+    """Split flattened author/affiliation/email lines and strip trailing backslash in abstract."""
+    # Remove stray trailing '\' right before closing abstract ']'
+    header_part = re.sub(
+        r"(abstract:\s*\[[\s\S]*?)\\\s*(\],\s*\n)",
+        r"\1\2",
+        header_part,
+    )
+    # Split single author entry containing `\ Affiliation \ ... email` into proper name/affiliation/email
+    # Uses balanced bracket matching so `#emph[wslohmil\@mit.edu]` inside `name: [...]` doesn't truncate!
+    name_tag = "( name: ["
+    idx = header_part.find(name_tag)
+    if idx != -1:
+        open_idx = idx + len("( name: ")
+        close_idx = _find_matching_bracket(header_part, open_idx)
+        if close_idx != -1:
+            tail = header_part[close_idx + 1 :]
+            m_tail = re.match(r',\s*affiliation:\s*"",\s*email:\s*""\s*\)', tail)
+            if m_tail:
+                raw_name = header_part[open_idx + 1 : close_idx]
+                # Join soft line wraps first, then split on explicit Typst line break ` \ `
+                joined = re.sub(r"\s*\n\s*", " ", raw_name)
+                raw_lines = [ln.strip() for ln in re.split(r"\s+\\\s+", joined) if ln.strip()]
+                if len(raw_lines) >= 2:
+                    name_line = raw_lines[0]
+                    affil_lines: list[str] = []
+                    email_lines: list[str] = []
+                    for ln in raw_lines[1:]:
+                        if "@" in ln:
+                            email_lines.append(ln)
+                        else:
+                            affil_lines.append(ln)
+                    affil_val = f"[{' \\ '.join(affil_lines)}]" if affil_lines else '""'
+                    email_val = f"[{' \\ '.join(email_lines)}]" if email_lines else '""'
+                    replacement = f"( name: [{name_line}],\n      affiliation: {affil_val},\n      email: {email_val} )"
+                    end_pos = close_idx + 1 + m_tail.end()
+                    header_part = header_part[:idx] + replacement + header_part[end_pos:]
+    return header_part
+
+
 def _postprocess_typst_refs(typ_text: str) -> str:
     """Enable equation numbering for LaTeX papers and resolve block/dangling Typst @labels."""
     # 1. Inject `#set math.equation(numbering: "(1)", supplement: none)` right after `#show: doc => conf(..., doc,)`
@@ -687,30 +1352,61 @@ def _postprocess_typst_refs(typ_text: str) -> str:
     conf_end = re.search(r"#show:\s*doc\s*=>\s*conf\([\s\S]*?\n\)\s*\n", typ_text)
     if conf_end:
         insert_pos = conf_end.end()
-        typ_text = (
-            typ_text[:insert_pos]
-            + '#set math.equation(numbering: "(1)", supplement: none)\n'
+        header_part = _postprocess_header_metadata(typ_text[:insert_pos])
+        body_part = (
+            '#set math.equation(numbering: "(1)", supplement: none)\n'
             + typ_text[insert_pos:]
         )
+    else:
+        header_part = ""
+        body_part = typ_text
+
+    # 1b. Replace KOBOUNNUMSTART ... $ ... $ ... KOBOUNNUMEND with unnumbered equation block
+    body_part = re.sub(
+        r"KOBOUNNUMSTART\s*(\$[\s\S]*?\$)\s*KOBOUNNUMEND",
+        lambda m: f"#[\n#set math.equation(numbering: none)\n{m.group(1)}\n]",
+        body_part,
+    )
+    # Clean any stray un-matched sentinel tokens
+    body_part = body_part.replace("KOBOUNNUMSTART", "").replace("KOBOUNNUMEND", "")
+
+    # 1c. Collapse bloated runs of >=3 `med` tokens inside display equations to `quad`
+    def _collapse_med(m: re.Match[str]) -> str:
+        return re.sub(r"(?:\bmed\s+){3,}", "quad ", m.group(0))
+
+    body_part = re.sub(r"^\$ [^\n]* \$(?:\s*<[A-Za-z0-9_:\-\.]+>)?$", _collapse_med, body_part, flags=re.MULTILINE)
+
+    # 1d. Rewrite nested subfigures & upright Example blocks
+    body_part = _rewrite_nested_subfigures(body_part)
+    body_part = _rewrite_example_blocks(body_part)
+
+    # 1e. Format References section with hanging indent and strip Pandoc `\YYYY` escapes
+    ref_hdr = re.search(r"#heading\(level:\s*1,\s*numbering:\s*none\)\[References\]", body_part)
+    if ref_hdr:
+        before_ref = body_part[: ref_hdr.end()]
+        after_ref = body_part[ref_hdr.end() :]
+        after_ref = re.sub(r"\\(\d{4})\b", r"\1", after_ref)
+        body_part = before_ref + "\n#set par(hanging-indent: 1.6em)\n" + after_ref
 
     # 2. Identify non-referenceable #block[...]<lbl> labels (theorems, definitions, lemmas, examples, etc.)
     # Step pos by `idx + len("#block[")` so nested #block[...] containers are also inspected.
+    combined_for_scan = header_part + body_part
     block_label_map: dict[str, str] = {}
     env_num_re = re.compile(
         r"(?:#strong\[)?(?:Theorem|Lemma|Definition|Proposition|Corollary|Remark|Example|Assumption|Claim|Conjecture)\s+([0-9A-Za-z.\-]+)"
     )
 
-    pos = 0
+    pos = len(header_part)
     while True:
-        idx = typ_text.find("#block[", pos)
+        idx = combined_for_scan.find("#block[", pos)
         if idx == -1:
             break
         depth = 0
         i = idx + len("#block")
         end_bracket = -1
-        while i < len(typ_text):
-            ch = typ_text[i]
-            if ch == "\\" and i + 1 < len(typ_text):
+        while i < len(combined_for_scan):
+            ch = combined_for_scan[i]
+            if ch == "\\" and i + 1 < len(combined_for_scan):
                 i += 2
                 continue
             if ch == "[":
@@ -723,20 +1419,16 @@ def _postprocess_typst_refs(typ_text: str) -> str:
             i += 1
         if end_bracket == -1:
             break
-        after = typ_text[end_bracket + 1 : end_bracket + 120]
+        after = combined_for_scan[end_bracket + 1 : end_bracket + 120]
         m_lbl = re.match(r"\s*<([A-Za-z0-9_:\-\.]+)>", after)
         if m_lbl:
             lbl = m_lbl.group(1)
-            block_body = typ_text[idx : end_bracket + 1]
+            block_body = combined_for_scan[idx : end_bracket + 1]
             m_num = env_num_re.search(block_body)
             block_label_map[lbl] = m_num.group(1) if m_num else lbl
         pos = idx + len("#block[")
 
     # 3. Deduplicate repeated <label> definitions in the body (LaTeX warns, Typst hard-errors).
-    body_start = conf_end.end() if conf_end else 0
-    header_part = typ_text[:body_start]
-    body_part = typ_text[body_start:]
-
     seen_labels: set[str] = set()
 
     def dedup_label(match: re.Match[str]) -> str:
@@ -766,6 +1458,8 @@ def _postprocess_typst_refs(typ_text: str) -> str:
         return f"{prefix}[{lbl}]"
 
     body_part = re.sub(r"(^|[^\w\\])@([A-Za-z0-9_:\-]+)", replace_ref, body_part)
+    # Keep short multi-equation refs like `(@eq:HJ, @eq:relHJ)` on one line
+    body_part = re.sub(r"\((@[A-Za-z0-9_:\-]+),\s+(@[A-Za-z0-9_:\-]+)\)", r"(\1,~\2)", body_part)
     return header_part + body_part
 
 
@@ -798,7 +1492,7 @@ def compile_tex_with_pandoc(
     if bib_files:
         for bib in bib_files:
             pandoc_cmd.append(f"--bibliography={bib}")
-        pandoc_cmd.append("--citeproc")
+        pandoc_cmd.extend(["--citeproc", "-M", "reference-section-title=References"])
 
     try:
         res = subprocess.run(pandoc_cmd, cwd=str(prep_tex.parent), capture_output=True, text=True)
@@ -806,16 +1500,18 @@ def compile_tex_with_pandoc(
             raise ConversionError(f"Failed converting LaTeX '{prep_tex.name}':\n{_format_subprocess_error(res)}")
 
         # Clean up Pandoc LaTeX->Typst edge cases:
-        # 1. Literal non-breaking tilde before @ref labels
-        # 2. Duplicate 'Table @tab:x' / 'Figure @fig:x' since Typst @ref renders the supplement
-        # 3. Trailing Typst line-break backslash (preceded by whitespace) right before ']'
-        # 4. Enable equation numbering for LaTeX papers so @eq:... references work
-        # 5. Resolve non-referenceable #block[...]<lbl> refs (Theorem/Lemma/Definition/etc.)
+        # 1. Stray zero-width space on Typst headings (e.g. `= \u200b<col> Title`)
+        # 2. Literal non-breaking tilde before @ref labels
+        # 3. Duplicate 'Table @tab:x' / 'Figure @fig:x' since Typst @ref renders the supplement
+        # 4. Trailing Typst line-break backslash (preceded by whitespace) right before ']'
+        # 5. Enable equation numbering for LaTeX papers so @eq:... references work
+        # 6. Resolve non-referenceable #block[...]<lbl> refs (Theorem/Lemma/Definition/etc.)
         #    and guard any dangling @lbl so Typst never fails on dropped labels
         typ_text = tmp_typ.read_text(encoding="utf-8", errors="ignore")
+        typ_text = re.sub(r"^(=+)\s+\u200b+", r"\1 ", typ_text, flags=re.MULTILINE)
         typ_text = re.sub(r"~(@[A-Za-z0-9_:\-]+)", r" \1", typ_text)
         typ_text = re.sub(
-            r"\b(Table|Tables|Figure|Figures|Fig\.|Figs\.|Section|Sections)\s+(@[A-Za-z0-9_:\-]+)",
+            r"\b(Table|Tables|Figure|Figures|Fig\.|Figs\.|Section|Sections|Subsection|Subsections|Subsubsection|subsection|section)\s+(@[A-Za-z0-9_:\-]+)",
             r"\2",
             typ_text,
         )

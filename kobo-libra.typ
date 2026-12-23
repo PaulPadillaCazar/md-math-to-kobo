@@ -14,10 +14,12 @@
   doc,
 ) = {
   // 1. Page geometry for 7-inch Kobo Libra B&W display
+  // Keep 5.5mm bottom margin for Markdown (no page numbers); add breathing room for numbered LaTeX papers.
+  let bottom-margin = if pagenumbering != none { 8.5mm } else { 5.5mm }
   set page(
     width: 107.0mm,
     height: 142.2mm,
-    margin: (top: 5.5mm, bottom: 5.5mm, left: 5.5mm, right: 5.5mm),
+    margin: (top: 5.5mm, bottom: bottom-margin, left: 5.5mm, right: 5.5mm),
     fill: rgb("#ffffff"),
     numbering: pagenumbering,
     columns: cols,
@@ -41,27 +43,51 @@
     first-line-indent: 0pt,
   )
 
-  // 3. Clean mathematical typography (auto-scale oversized display equations to fit printable width)
+  // 3. Clean mathematical typography (auto-scale oversized display equations to fit printable width,
+  //    keeping equation numbers (N) at full native 10pt size)
   show math.equation: set text(
     font: ("New Computer Modern Math",),
     fill: rgb("#000000"),
   )
+  set math.equation(number-align: right + horizon)
   show math.equation.where(block: true): it => layout(bounds => {
     let sz = measure(it)
     if sz.width > bounds.width {
-      let ratio = (bounds.width / sz.width) * 100%
-      block(
-        width: 100%,
-        above: 0.85em,
-        below: 0.85em,
-        breakable: false,
-        align(center, scale(x: ratio, y: ratio, reflow: true, it)),
-      )
+      if it.numbering != none {
+        let num-text = context numbering(it.numbering, ..counter(math.equation).at(it.location()))
+        let num-box = block(inset: (left: 4pt), text(size: 10pt, num-text))
+        let avail = bounds.width - measure(num-box).width - 4pt
+        let body-only = math.equation(block: true, numbering: none, it.body)
+        let bsz = measure(body-only)
+        let ratio = if bsz.width > avail and bsz.width > 0pt { (avail / bsz.width) * 100% } else { 100% }
+        block(
+          width: 100%,
+          above: 0.8em,
+          below: 0.8em,
+          breakable: false,
+          grid(
+            columns: (1fr, auto),
+            align: (center + horizon, right + horizon),
+            column-gutter: 4pt,
+            scale(x: ratio, y: ratio, reflow: true, body-only),
+            num-box,
+          ),
+        )
+      } else {
+        let ratio = (bounds.width / sz.width) * 100%
+        block(
+          width: 100%,
+          above: 0.8em,
+          below: 0.8em,
+          breakable: false,
+          align(center, scale(x: ratio, y: ratio, reflow: true, it)),
+        )
+      }
     } else {
       block(
         width: 100%,
-        above: 0.85em,
-        below: 0.85em,
+        above: 0.8em,
+        below: 0.8em,
         breakable: true,
         align(center, it),
       )
@@ -87,8 +113,12 @@
     block(above: above, below: below, sticky: true, text(size: size, it))
   }
 
-  // 5. Links & cross-references: pure black (no muddy grey dithering on e-ink)
-  show link: it => underline(stroke: 0.4pt + rgb("#000000"), offset: 1.5pt, text(fill: rgb("#000000"), it))
+  // 5. Links & cross-references: pure black; underline external URLs only (not internal figure/eq refs)
+  show link: it => if type(it.dest) == location or type(it.dest) == label {
+    text(fill: rgb("#000000"), it)
+  } else {
+    underline(stroke: 0.4pt + rgb("#000000"), offset: 1.5pt, text(fill: rgb("#000000"), it))
+  }
   show ref: set text(fill: rgb("#000000"))
 
   // 6. Blockquotes, lists, and horizontal rules
@@ -146,8 +176,26 @@
   }
   show table.cell.where(y: 0): set text(weight: "bold")
 
-  // 9. Images & figures: automatically fit within printable width without upscaling
+  // 9. Images, figures & subfigures: crisp numbering (Figure 1a, 1b, 1, 2) without inflating global counter
   set image(width: auto)
+  let _subfig-num(_) = {
+    let parent = counter(figure.where(kind: image)).get().first()
+    let sub = counter(figure.where(kind: "kobo-subfig")).get().first()
+    str(parent) + numbering("a", sub)
+  }
+  show figure.where(kind: "kobo-subfig"): set figure(supplement: [Figure], numbering: _subfig-num)
+  show figure.where(kind: "kobo-subfig"): set block(breakable: false, below: 0.8em)
+  show figure.where(kind: "kobo-subfig"): set image(width: 88%)
+  show ref: it => {
+    if it.element != none and it.element.func() == figure and it.element.kind == "kobo-subfig" {
+      let loc = it.element.location()
+      let parent = counter(figure.where(kind: image)).at(loc).first()
+      let sub = counter(figure.where(kind: "kobo-subfig")).at(loc).first()
+      link(loc)[Figure #parent#numbering("a", sub)]
+    } else {
+      it
+    }
+  }
 
   doc
 }
@@ -210,15 +258,15 @@
   if has-header {
     block(below: 0.9em, width: 100%)[
       #if title != none {
-        align(center, block(below: 0.4em)[
-          #text(weight: "bold", size: 1.4em, hyphenate: false)[#title #if thanks != none {
+        align(center, block(below: 0.35em)[
+          #text(weight: "bold", size: 1.25em, hyphenate: false)[#title #if thanks != none {
               footnote(thanks, numbering: "*")
               counter(footnote).update(n => n - 1)
             }]
           #(
             if subtitle != none {
               parbreak()
-              text(weight: "bold", size: 1.15em, hyphenate: false)[#subtitle]
+              text(weight: "bold", size: 1.08em, hyphenate: false)[#subtitle]
             }
           )
         ])
@@ -243,9 +291,10 @@
       }
 
       #if abstract != none {
-        block(inset: (x: 0.6em, y: 0.5em), stroke: (y: 0.4pt + rgb("#000000")))[
-          #if abstract-title != none [#text(weight: "bold", size: 9pt)[#abstract-title] #h(0.5em)]
-          #text(size: 9pt)[#abstract]
+        block(inset: (x: 0.45em, y: 0.3em), stroke: (y: 0.4pt + rgb("#000000")), breakable: false)[
+          #set par(leading: 0.45em, spacing: 0.42em)
+          #if abstract-title != none [#text(weight: "bold", size: 7.9pt)[#abstract-title] #h(0.4em)]
+          #text(size: 7.9pt)[#abstract]
         ]
       }
     ]

@@ -342,6 +342,199 @@ class TestVectorPdfCropper(unittest.TestCase):
                 self.assertGreater(out_pdf.stat().st_size, 5_000)
 
 
+class TestRound3ConsistencyTransforms(unittest.TestCase):
+    def test_hoist_section_labels(self) -> None:
+        tex = (
+            "\\section{\\label{col} Constrained Action}\n"
+            "\\subsection[Short]{\\label{sub:a} Long Title \\label{sub:b}}\n"
+            "%\\section{\\label{skip} Commented}\n"
+        )
+        out = pc._hoist_section_labels(tex)
+        self.assertIn("\\section{Constrained Action}\\label{col}", out)
+        self.assertIn("\\subsection[Short]{Long Title}\\label{sub:a}\\label{sub:b}", out)
+        self.assertIn("%\\section{\\label{skip} Commented}", out)
+
+    def test_preserve_inline_abstract_order(self) -> None:
+        tex_center = (
+            "\\documentclass{article}\n"
+            "\\begin{document}\n"
+            "\\begin{center}\n"
+            "{\\Large \\bf My Great Paper}\n"
+            "{\\large Alice Smith \\par}\n"
+            "{\\sl MIT \\par}\n"
+            "\\end{center}\n"
+            "\\begin{abstract}Summary text.\\end{abstract}\n"
+            "\\section{Intro}\n"
+            "\\end{document}\n"
+        )
+        promoted = pc._preserve_inline_abstract_order(tex_center)
+        self.assertIn("\\title{My Great Paper}", promoted)
+        self.assertIn("\\author{Alice Smith", promoted)
+        self.assertIn("\\maketitle", promoted)
+        self.assertLess(promoted.find("\\maketitle"), promoted.find("\\begin{abstract}"))
+
+        tex_fallback = (
+            "\\documentclass{article}\n"
+            "\\begin{document}\n"
+            "\\noindent Custom Header Block\n"
+            "\\begin{abstract}Inline summary.\\end{abstract}\n"
+            "\\end{document}\n"
+        )
+        fallback = pc._preserve_inline_abstract_order(tex_fallback)
+        self.assertNotIn("\\begin{abstract}", fallback)
+        self.assertIn("\\textbf{Abstract}", fallback)
+        self.assertLess(fallback.find("Custom Header Block"), fallback.find("Inline summary."))
+
+    def test_split_multilabel_align_preserves_nested_envs(self) -> None:
+        tex = (
+            "\\begin{align}\n"
+            "a &= \\begin{bmatrix} 1 & 2 \\\\ 3 & 4 \\end{bmatrix} \\label{eq:one} \\\\\n"
+            "b &= c \\nonumber \\\\\n"
+            "d &= e \\label{eq:two}\n"
+            "\\end{align}\n"
+        )
+        out = pc._split_multilabel_align(tex)
+        self.assertEqual(out.count("\\begin{equation}"), 2)
+        self.assertEqual(out.count("\\begin{equation*}"), 1)
+        self.assertIn("\\begin{bmatrix} 1 & 2 \\\\ 3 & 4 \\end{bmatrix}", out)
+        self.assertNotIn("\\nonumber", out)
+
+        unbalanced = (
+            "\\begin{align}\n"
+            "x &= \\left( a \\label{eq:u1} \\\\\n"
+            "  &+ b \\right) \\label{eq:u2}\n"
+            "\\end{align}\n"
+        )
+        self.assertEqual(pc._split_multilabel_align(unbalanced), unbalanced)
+
+    def test_mark_unnumbered_equations_and_postprocess(self) -> None:
+        tex = (
+            "\\begin{equation*} x = 1 \\end{equation*}\n"
+            "\\begin{equation} y = 2 \\label{eq:y} \\end{equation}\n"
+            "\\begin{equation} z = 3 \\nonumber \\end{equation}\n"
+        )
+        marked = pc._mark_unnumbered_equations(tex)
+        self.assertEqual(marked.count("KOBOUNNUMSTART"), 2)
+        self.assertNotIn("\n\nKOBOUNNUMSTART", marked)
+        self.assertNotIn("KOBOUNNUMSTART \\begin{equation} y", marked)
+
+        typ = (
+            "#show: doc => conf(\n  cols: 1,\n  doc,\n)\n\n"
+            "KOBOUNNUMSTART $ x = 1 $ KOBOUNNUMEND\n"
+            "$ y = 2 $ <eq:y>\n"
+            "See (@eq:y) and (@eq:y, @eq:y).\n"
+        )
+        post = pc._postprocess_typst_refs(typ)
+        self.assertNotIn("KOBOUNNUMSTART", post)
+        self.assertNotIn("KOBOUNNUMEND", post)
+        self.assertIn("#set math.equation(numbering: none)", post)
+        self.assertIn("(@eq:y,~@eq:y)", post)
+
+    def test_upgrade_acknowledgements_and_spacers(self) -> None:
+        tex = (
+            "\\documentclass{article}\\begin{document}\n"
+            "$ \\ $\n"
+            "\\noindent {\\bf Acknowledgements}\n"
+            "Thanks to everyone.\n"
+            "\\end{document}\n"
+        )
+        out = pc._upgrade_acknowledgements_and_spacers(tex)
+        self.assertNotIn("$ \\ $", out)
+        self.assertIn("\\section*{Acknowledgements}", out)
+
+    def test_rewrite_nested_subfigures(self) -> None:
+        typ = (
+            "#figure(\n"
+            "  [#figure(image(\"a.pdf\"), caption: [Sub A]) <fig:1a>\n"
+            "   #figure(image(\"b.pdf\"), caption: [Sub B]) <fig:1b>],\n"
+            "  caption: [Outer],\n"
+            ") <fig:1>\n"
+        )
+        out = pc._rewrite_nested_subfigures(typ)
+        self.assertIn('#counter(figure.where(kind: "kobo-subfig")).update(0)', out)
+        self.assertIn("#block(breakable: true)[", out)
+        self.assertIn("#show figure.where(kind: image): set block(breakable: true)", out)
+        # 1 counter reset line + 2 inner subfigures
+        self.assertEqual(out.count('kind: "kobo-subfig"'), 3)
+
+    def test_rewrite_example_blocks_unwraps_all_paragraphs(self) -> None:
+        typ = (
+            "#block[#strong[Example 1]. #emph[#strong[: Oscillator.] First paragraph with $ x = 1 $.]\n\n"
+            "#emph[Second paragraph that is also long enough to be unwrapped cleanly back to upright roman.]\n\n"
+            "Short #emph[italic] word remains.]\n"
+        )
+        out = pc._rewrite_example_blocks(typ)
+        self.assertIn("#strong[Example 1: Oscillator.] First paragraph", out)
+        self.assertNotIn("#emph[Second paragraph", out)
+        self.assertIn("Second paragraph that is also long enough", out)
+        self.assertIn("Short #emph[italic] word remains.", out)
+
+    def test_postprocess_header_metadata_balanced_brackets(self) -> None:
+        header = (
+            "#show: doc => conf(\n"
+            "  authors: (\n"
+            '    ( name: [Alice Smith \\ MIT \\ #emph[alice\\@mit.edu]], affiliation: "", email: "" )\n'
+            "  ),\n"
+            "  abstract: [Summary text. \\],\n"
+            "  doc,\n"
+            ")\n"
+        )
+        out = pc._postprocess_header_metadata(header)
+        self.assertIn("name: [Alice Smith]", out)
+        self.assertIn("affiliation: [MIT]", out)
+        self.assertIn("email: [#emph[alice\\@mit.edu]]", out)
+        self.assertIn("abstract: [Summary text. ],", out)
+
+    def test_bbl_preferred_over_bib_and_cite_opt_args(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            work = pathlib.Path(td)
+            (work / "refs.bib").write_text(
+                "@article{KLein, title={Old}}\n",
+                encoding="utf-8",
+            )
+            (work / "paper.bbl").write_text(
+                "\\begin{thebibliography}{1}\n"
+                "\\bibitem{Klein} F. Klein. \\newblock On action.\n"
+                "\\end{thebibliography}\n",
+                encoding="utf-8",
+            )
+            tex = work / "paper.tex"
+            tex.write_text(
+                "\\documentclass{article}\\begin{document}\n"
+                "See \\cite[page 35]{Klein} and \\cite{klein}.\n"
+                "\\bibliography{refs}{}\n"
+                "\\end{document}\n",
+                encoding="utf-8",
+            )
+            prep, _, bibs = pc.prepare_tex_for_pandoc(tex, work)
+            prep_text = prep.read_text(encoding="utf-8")
+            self.assertEqual(bibs, [])
+            self.assertIn("[1, page 35]", prep_text)
+            self.assertIn("[1]", prep_text)
+            self.assertNotIn("\\newblock", prep_text)
+            self.assertIn("\\textbf{[1]} F. Klein. On action.", prep_text)
+
+    def test_bib_case_insensitive_key_normalization_without_bbl(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            work = pathlib.Path(td)
+            (work / "refs.bib").write_text(
+                "@article{KLein, title={Test}, author={Klein, F.}, year={1900}}\n",
+                encoding="utf-8",
+            )
+            tex = work / "paper.tex"
+            tex.write_text(
+                "\\documentclass{article}\\begin{document}\n"
+                "See \\cite[p. 4]{klein}.\n"
+                "\\bibliography{refs}\n"
+                "\\end{document}\n",
+                encoding="utf-8",
+            )
+            prep, _, bibs = pc.prepare_tex_for_pandoc(tex, work)
+            prep_text = prep.read_text(encoding="utf-8")
+            self.assertEqual(len(bibs), 1)
+            self.assertIn("\\cite[p. 4]{KLein}", prep_text)
+
+
 class TestSamplePaperIntegration(unittest.TestCase):
     def test_sample_paper_tex_with_save_md(self) -> None:
         pc.ensure_local_bin_on_path()
