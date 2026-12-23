@@ -2,6 +2,8 @@
 
 A lightweight, 100% local/account-free conversion toolkit for **Windows 11** and **Linux (KDE Plasma / Dolphin & CLI)** that turns math-dense Markdown notes, **arXiv/LaTeX journal papers**, and **journal PDFs** into crisp, high-contrast files tailored for a **7-inch monochrome Kobo Libra e-reader** (no API keys or cloud OCR required).
 
+> **Looking for step-by-step examples?** See **[HELP.md](HELP.md)** for a quick guide on rendering LaTeX (`.tex`), arXiv IDs/URLs, journal PDFs, and Markdown notes.
+
 ---
 
 ## Quick Start
@@ -91,7 +93,8 @@ A lightweight, 100% local/account-free conversion toolkit for **Windows 11** and
 │   ├── chapter1-benchmark.md    # Real-world 50-page graduate math/control systems benchmark
 │   ├── sample-paper.tex         # Academic LaTeX fixture (twocolumn, macros, theorems, wide matrix, table)
 │   └── test_paper_converter.py  # Unit & integration tests for lib/paper_converter.py
-├── README.md                    # Project documentation (this file)
+├── README.md                    # Project overview & setup instructions (this file)
+├── HELP.md                      # Practical usage guide (how to render LaTeX, arXiv, PDFs & Markdown)
 └── ANTIGRAVITY_HYDRATION.md     # Agent context-hydration runbook for future maintenance & upgrades
 ```
 
