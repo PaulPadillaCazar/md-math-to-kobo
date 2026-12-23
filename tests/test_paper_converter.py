@@ -17,6 +17,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "lib"))
 
 import paper_converter as pc  # noqa: E402
+import pdf_cropper  # noqa: E402
 
 
 class TestArxivParsing(unittest.TestCase):
@@ -222,16 +223,74 @@ class TestK2pdfoptAndFallback(unittest.TestCase):
 
             with mock.patch.object(pc, "download_url", side_effect=fake_download), \
                  mock.patch.object(pc, "convert_tex_directory", side_effect=pc.ConversionError("pandoc boom")), \
-                 mock.patch.object(pc, "run_k2pdfopt") as mock_k2:
+                 mock.patch.object(pc, "run_pdf_optimization") as mock_opt:
                 pc.convert_arxiv("2301.12345", out_pdf, template, preset="reflow", save_md=False, no_fallback=False)
-                mock_k2.assert_called_once()
+                mock_opt.assert_called_once()
 
             with mock.patch.object(pc, "download_url", side_effect=fake_download), \
                  mock.patch.object(pc, "convert_tex_directory", side_effect=pc.ConversionError("pandoc boom")), \
-                 mock.patch.object(pc, "run_k2pdfopt") as mock_k2:
+                 mock.patch.object(pc, "run_pdf_optimization") as mock_opt:
                 with self.assertRaises(pc.ConversionError):
                     pc.convert_arxiv("2301.12345", out_pdf, template, preset="reflow", save_md=False, no_fallback=True)
-                mock_k2.assert_not_called()
+                mock_opt.assert_not_called()
+
+
+class TestVectorPdfCropper(unittest.TestCase):
+    def test_two_column_segmentation_reading_order(self) -> None:
+        from PIL import Image, ImageDraw
+
+        img = Image.new("L", (1000, 1200), 255)
+        draw = ImageDraw.Draw(img)
+        # Full-width title band across top
+        draw.rectangle([100, 60, 900, 160], fill=0)
+        # Two-column body below with clear center gutter (460..540)
+        for y in range(240, 1080, 24):
+            draw.rectangle([100, y, 450, y + 10], fill=0)
+            draw.rectangle([550, y, 900, y + 10], fill=0)
+
+        bbox = pdf_cropper.analyze_ink(img)
+        self.assertIsNotNone(bbox)
+        assert bbox is not None
+        regions = pdf_cropper.segment_page_regions(img, bbox, force_single_col=False)
+        self.assertEqual(len(regions), 3)
+        title, left, right = regions
+        # Title spans across center; left strictly left of right
+        self.assertLess(title[0], 200)
+        self.assertGreater(title[2], 800)
+        self.assertLess(left[2], right[0])
+        self.assertGreater(left[1], title[1])
+        self.assertGreater(right[1], title[1])
+
+    def test_vertical_slicing_cuts_only_on_whitespace(self) -> None:
+        from PIL import Image, ImageDraw
+
+        img = Image.new("L", (400, 1200), 255)
+        draw = ImageDraw.Draw(img)
+        # Draw horizontal text lines (12px ink, 14px white gap)
+        for y in range(20, 1180, 26):
+            draw.rectangle([20, y, 380, y + 12], fill=0)
+
+        bbox = pdf_cropper.analyze_ink(img)
+        assert bbox is not None
+        slices = pdf_cropper.slice_region_vertically(img, bbox, target_w_mm=99.0, max_h_mm=134.2)
+        self.assertGreater(len(slices), 1)
+        gray = img.convert("L")
+        for x0, y0, x1, y1 in slices:
+            # Slice top/bottom padding edges should be blank (white = 255)
+            self.assertEqual(min(gray.crop((x0, y0, x1, y0 + 1)).getdata()), 255)
+            self.assertEqual(min(gray.crop((x0, y1 - 1, x1, y1)).getdata()), 255)
+
+    def test_end_to_end_vector_presets_on_sample_pdf(self) -> None:
+        pc.ensure_local_bin_on_path()
+        if not (shutil.which("pdftoppm") and shutil.which("typst")):
+            self.skipTest("pdftoppm/typst not installed")
+        src_pdf = REPO_ROOT / "sample-test.pdf"
+        with tempfile.TemporaryDirectory() as td:
+            for preset in ("reflow", "native-2col", "landscape"):
+                out_pdf = pathlib.Path(td) / f"out-{preset}.pdf"
+                pdf_cropper.convert_pdf_vector(src_pdf, out_pdf, preset=preset)
+                self.assertTrue(out_pdf.is_file())
+                self.assertGreater(out_pdf.stat().st_size, 5_000)
 
 
 class TestSamplePaperIntegration(unittest.TestCase):

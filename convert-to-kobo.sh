@@ -31,14 +31,15 @@ Supported inputs:
   .md, .markdown, .mdown, .mkd   -> <name>.pdf (Pandoc + Typst)
   .tex, .ltx                     -> <name>-kobo.pdf (Pandoc + Typst, EPS->PDF via gs)
   .tar.gz, .tgz, .tar, .zip, .gz -> <name>-kobo.pdf (extracts root .tex or PDF-only)
-  arXiv ID or URL                -> <id>-kobo.pdf (e-print .tex; auto-fallback to PDF+k2pdfopt)
-  .pdf                           -> <name>-kobo.pdf (offline k2pdfopt reflow/crop)
+  arXiv ID or URL                -> <id>-kobo.pdf (e-print .tex; auto-fallback to PDF engine)
+  .pdf                           -> <name>-kobo.pdf (built-in native vector crop/slice; optional k2pdfopt)
 
 Options:
-  --preset <name>   k2pdfopt preset for PDFs: reflow (default), native-2col, landscape
+  --preset <name>   PDF layout preset: reflow (default), native-2col, landscape
+  --engine <name>   PDF engine: auto (default), vector (built-in), k2pdfopt (optional)
   -o, --out-dir <d> Write generated PDF(s) to directory <d>
   --save-md         Also export Markdown (<name>-kobo.md) for .tex / arXiv inputs
-  --no-fallback     Do not fall back to arXiv PDF + k2pdfopt if .tex source is missing/fails
+  --no-fallback     Do not fall back to arXiv PDF optimization if .tex source is missing/fails
   --gui             Show desktop notifications (notify-send) on success and a dialog
                     (kdialog/zenity) on error (used by Dolphin Service Menus)
   -h, --help        Show this help message and exit
@@ -51,7 +52,7 @@ while [[ $# -gt 0 ]]; do
             GUI_MODE=1
             shift
             ;;
-        --preset|-o|--out-dir)
+        --preset|--engine|-o|--out-dir)
             if [[ $# -lt 2 || -z "${2:-}" ]]; then
                 echo "Error: $1 requires a value." >&2
                 exit 1
@@ -59,7 +60,7 @@ while [[ $# -gt 0 ]]; do
             PASS_ARGS+=("$1" "$2")
             shift 2
             ;;
-        --preset=*|--out-dir=*)
+        --preset=*|--engine=*|--out-dir=*)
             PASS_ARGS+=("$1")
             shift
             ;;

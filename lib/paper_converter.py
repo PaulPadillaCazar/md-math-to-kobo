@@ -17,6 +17,11 @@ import urllib.error
 import urllib.request
 import zipfile
 
+try:
+    from . import pdf_cropper
+except ImportError:
+    import pdf_cropper  # type: ignore[no-redef]
+
 USER_AGENT = "kobo-md2pdf/1.0 (+https://github.com/PaulPadillaCazar/md-math-to-kobo)"
 
 MARKDOWN_EXTS = {".md", ".markdown", ".mdown", ".mkd"}
@@ -752,7 +757,7 @@ def build_k2pdfopt_cmd(input_pdf: pathlib.Path, output_pdf: pathlib.Path, preset
 
 
 def run_k2pdfopt(input_pdf: pathlib.Path, output_pdf: pathlib.Path, preset: str) -> None:
-    """Reflow/optimize a PDF locally via k2pdfopt."""
+    """Reflow/optimize a PDF locally via k2pdfopt (optional external tool)."""
     ensure_local_bin_on_path()
     k2_bin = shutil.which("k2pdfopt")
     if not k2_bin:
@@ -768,6 +773,40 @@ def run_k2pdfopt(input_pdf: pathlib.Path, output_pdf: pathlib.Path, preset: str)
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0 or not output_pdf.is_file():
         raise ConversionError(f"k2pdfopt failed on '{input_pdf}':\n{_format_subprocess_error(res)}")
+
+
+def run_pdf_optimization(
+    input_pdf: pathlib.Path,
+    output_pdf: pathlib.Path,
+    preset: str,
+    engine: str = "auto",
+) -> str:
+    """Optimize a PDF for Kobo Libra B&W using the built-in vector engine or optional k2pdfopt.
+
+    Returns the name of the engine actually used ('vector' or 'k2pdfopt').
+    """
+    ensure_local_bin_on_path()
+    if engine == "k2pdfopt":
+        run_k2pdfopt(input_pdf, output_pdf, preset)
+        return "k2pdfopt"
+
+    if engine == "vector" or preset in ("native-2col", "landscape"):
+        try:
+            pdf_cropper.convert_pdf_vector(input_pdf, output_pdf, preset=preset)
+        except Exception as exc:
+            raise ConversionError(f"Built-in vector PDF conversion failed on '{input_pdf}':\n{exc}") from exc
+        return "vector"
+
+    # engine == "auto" and preset == "reflow": use k2pdfopt if installed, else built-in vector engine
+    if shutil.which("k2pdfopt"):
+        run_k2pdfopt(input_pdf, output_pdf, preset)
+        return "k2pdfopt"
+
+    try:
+        pdf_cropper.convert_pdf_vector(input_pdf, output_pdf, preset=preset)
+    except Exception as exc:
+        raise ConversionError(f"Built-in vector PDF conversion failed on '{input_pdf}':\n{exc}") from exc
+    return "vector"
 
 
 def download_url(url: str, dest: pathlib.Path, timeout: int = 60) -> pathlib.Path:
@@ -812,10 +851,12 @@ def convert_arxiv(
     preset: str,
     save_md: bool,
     no_fallback: bool,
+    engine: str = "auto",
 ) -> None:
-    """Fetch arXiv e-print source, compile via Pandoc + Typst, and fall back to PDF + k2pdfopt if needed."""
+    """Fetch arXiv e-print source, compile via Pandoc + Typst, and fall back to PDF optimization if needed."""
     eprint_url = f"https://arxiv.org/e-print/{arxiv_id}"
     pdf_url = f"https://arxiv.org/pdf/{arxiv_id}.pdf"
+    fallback_label = "k2pdfopt" if (engine == "k2pdfopt" or (engine == "auto" and preset == "reflow" and shutil.which("k2pdfopt"))) else "built-in vector engine"
 
     with tempfile.TemporaryDirectory(prefix="kobo-arxiv-") as tmp_raw:
         tmp_dir = pathlib.Path(tmp_raw)
@@ -831,10 +872,10 @@ def convert_arxiv(
                     f"arXiv {arxiv_id} is a PDF-only submission (no LaTeX source available), and --no-fallback was set."
                 )
             print(
-                f"[notice] arXiv {arxiv_id} is PDF-only; falling back to k2pdfopt ({preset})...",
+                f"[notice] arXiv {arxiv_id} is PDF-only; falling back to {fallback_label} ({preset})...",
                 file=sys.stderr,
             )
-            run_k2pdfopt(payload_path, output_pdf, preset)
+            run_pdf_optimization(payload_path, output_pdf, preset, engine=engine)
             return
 
         try:
@@ -846,12 +887,12 @@ def convert_arxiv(
             first_line = str(exc).splitlines()[0]
             print(
                 f"[notice] arXiv {arxiv_id} LaTeX compilation failed ({first_line}); "
-                f"falling back to arXiv PDF + k2pdfopt ({preset})...",
+                f"falling back to arXiv PDF + {fallback_label} ({preset})...",
                 file=sys.stderr,
             )
             pdf_file = tmp_dir / "paper.pdf"
             download_url(pdf_url, pdf_file)
-            run_k2pdfopt(pdf_file, output_pdf, preset)
+            run_pdf_optimization(pdf_file, output_pdf, preset, engine=engine)
 
 
 def convert_one(
@@ -861,6 +902,7 @@ def convert_one(
     out_dir: pathlib.Path | None,
     save_md: bool,
     no_fallback: bool,
+    engine: str = "auto",
 ) -> pathlib.Path:
     """Convert a single input argument and return the generated PDF path."""
     kind, src_path, arxiv_info = classify_input(raw_arg)
@@ -873,7 +915,7 @@ def convert_one(
 
     if kind == "pdf":
         assert src_path is not None
-        run_k2pdfopt(src_path, output_pdf, preset)
+        run_pdf_optimization(src_path, output_pdf, preset, engine=engine)
         return output_pdf
 
     if kind == "tex":
@@ -903,7 +945,7 @@ def convert_one(
             extract_dir = pathlib.Path(tmp_raw) / "src"
             payload_kind, payload_path = extract_archive_or_eprint(src_path, extract_dir)
             if payload_kind == "pdf":
-                run_k2pdfopt(payload_path, output_pdf, preset)
+                run_pdf_optimization(payload_path, output_pdf, preset, engine=engine)
             else:
                 convert_tex_directory(extract_dir, output_pdf, template_path, save_md=save_md)
         return output_pdf
@@ -912,7 +954,13 @@ def convert_one(
         assert arxiv_info is not None
         arxiv_id, _ = arxiv_info
         convert_arxiv(
-            arxiv_id, output_pdf, template_path, preset=preset, save_md=save_md, no_fallback=no_fallback
+            arxiv_id,
+            output_pdf,
+            template_path,
+            preset=preset,
+            save_md=save_md,
+            no_fallback=no_fallback,
+            engine=engine,
         )
         return output_pdf
 
@@ -934,7 +982,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--preset",
         choices=("reflow", "native-2col", "landscape"),
         default="reflow",
-        help="k2pdfopt layout preset for PDF inputs (default: reflow)",
+        help="Layout preset for PDF inputs (default: reflow)",
+    )
+    parser.add_argument(
+        "--engine",
+        choices=("auto", "vector", "k2pdfopt"),
+        default="auto",
+        help="PDF conversion engine: auto (default), vector (built-in native vector), or k2pdfopt",
     )
     parser.add_argument(
         "-o",
@@ -1003,6 +1057,7 @@ def main(argv: list[str] | None = None) -> int:
                 out_dir=args.out_dir,
                 save_md=args.save_md,
                 no_fallback=args.no_fallback,
+                engine=args.engine,
             )
             converted.append(out_pdf)
         except ConversionError as exc:

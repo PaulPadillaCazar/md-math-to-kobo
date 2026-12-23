@@ -12,6 +12,7 @@ CLI_LINK="$BIN_DIR/convert-to-kobo"
 SERVICEMENU_FILE="${XDG_DATA_HOME:-$HOME/.local/share}/kio/servicemenus/convert-to-kobo.desktop"
 PDF_SERVICEMENU_FILE="${XDG_DATA_HOME:-$HOME/.local/share}/kio/servicemenus/convert-to-kobo-pdf.desktop"
 CONVERTER_PY="$SCRIPT_DIR/lib/paper_converter.py"
+PDF_CROPPER_PY="$SCRIPT_DIR/lib/pdf_cropper.py"
 
 for candidate in "$BIN_DIR" "$HOME/.local/bin"; do
     if [[ -d "$candidate" && ":${PATH}:" != *":${candidate}:"* ]]; then
@@ -118,14 +119,16 @@ version_ge() {
 
 test_pdf_geometry() {
     local pdf_path="$1"
-    python3 - "$pdf_path" <<'PY'
+    local expected_w="${2:-107.0}"
+    local expected_h="${3:-142.2}"
+    python3 - "$pdf_path" "$expected_w" "$expected_h" <<'PY'
 import os
 import re
 import sys
 
 pdf_path = sys.argv[1]
-expected_w = 107.0
-expected_h = 142.2
+expected_w = float(sys.argv[2])
+expected_h = float(sys.argv[3])
 tolerance = 0.15
 
 if not os.path.isfile(pdf_path):
@@ -200,7 +203,7 @@ fi
 
 # 2. Core workspace files, CLI symlink, and Dolphin Service Menus
 missing_core=()
-for f in "$TEMPLATE_PATH" "$CONVERTER_PATH" "$INSTALLER_PATH" "$CONVERTER_PY"; do
+for f in "$TEMPLATE_PATH" "$CONVERTER_PATH" "$INSTALLER_PATH" "$CONVERTER_PY" "$PDF_CROPPER_PY"; do
     if [[ ! -f "$f" ]]; then
         missing_core+=("$(basename -- "$f")")
     fi
@@ -212,7 +215,7 @@ for f in "$CONVERTER_PATH" "$INSTALLER_PATH" "$SCRIPT_DIR/run-diagnostics.sh"; d
     fi
 done
 if [[ "${#missing_core[@]}" -eq 0 && "${#non_exec[@]}" -eq 0 ]]; then
-    add_check_result "Workspace files present" 1 "kobo-libra.typ, convert-to-kobo.sh, install-linux.sh, lib/paper_converter.py"
+    add_check_result "Workspace files present" 1 "kobo-libra.typ, convert-to-kobo.sh, install-linux.sh, lib/paper_converter.py, lib/pdf_cropper.py"
 else
     details=""
     [[ "${#missing_core[@]}" -gt 0 ]] && details+="Missing: ${missing_core[*]}. "
@@ -386,19 +389,37 @@ else
     add_check_result "Error-handling path (missing file)" 0 "Exit=$err_exit; unexpected output: $err_out"
 fi
 
-# 6. Optional k2pdfopt availability check (non-fatal if not downloaded yet)
-if k2_path="$(command -v k2pdfopt 2>/dev/null)"; then
-    k2_src="$TEMP_DIR/k2-input.pdf"
-    k2_out_dir="$TEMP_DIR/k2-out"
-    mkdir -p "$k2_out_dir"
-    cp "$SCRIPT_DIR/sample-test.pdf" "$k2_src"
-    if k2_msg="$("$CONVERTER_PATH" --preset reflow --out-dir "$k2_out_dir" "$k2_src" 2>&1)" && [[ -s "$k2_out_dir/k2-input-kobo.pdf" ]]; then
-        add_check_result "k2pdfopt reflow check" 1 "$k2_path (output created)"
+# 6. Built-in native vector PDF conversion check (reflow portrait + landscape)
+vec_src="$TEMP_DIR/vec-input.pdf"
+vec_out_dir="$TEMP_DIR/vec-out"
+mkdir -p "$vec_out_dir"
+cp "$SCRIPT_DIR/sample-test.pdf" "$vec_src"
+vec_reflow_out="$vec_out_dir/vec-input-kobo.pdf"
+if v_msg="$("$CONVERTER_PATH" --engine vector --preset reflow --out-dir "$vec_out_dir" "$vec_src" 2>&1)" && [[ -s "$vec_reflow_out" ]]; then
+    geom="$(test_pdf_geometry "$vec_reflow_out" 107.0 142.2)"
+    IFS='|' read -r g_status _ g_msg <<< "$geom"
+    if [[ "$g_status" == "VALID" ]]; then
+        add_check_result "Vector PDF engine (reflow)" 1 "$g_msg"
     else
-        add_check_result "k2pdfopt reflow check" 0 "k2pdfopt failed: $k2_msg"
+        add_check_result "Vector PDF engine (reflow)" 0 "$g_msg"
     fi
 else
-    printf '%s[INFO] k2pdfopt not installed yet (optional until downloaded from https://www.willus.com/k2pdfopt/download/ into ~/.local/bin/k2pdfopt)%s\n' "$C_YELLOW" "$C_RESET"
+    add_check_result "Vector PDF engine (reflow)" 0 "Failed: $v_msg"
+fi
+
+vec_land_dir="$TEMP_DIR/vec-land"
+mkdir -p "$vec_land_dir"
+vec_land_out="$vec_land_dir/vec-input-kobo.pdf"
+if v_msg="$("$CONVERTER_PATH" --engine vector --preset landscape --out-dir "$vec_land_dir" "$vec_src" 2>&1)" && [[ -s "$vec_land_out" ]]; then
+    geom="$(test_pdf_geometry "$vec_land_out" 142.2 107.0)"
+    IFS='|' read -r g_status _ g_msg <<< "$geom"
+    if [[ "$g_status" == "VALID" ]]; then
+        add_check_result "Vector PDF engine (landscape)" 1 "$g_msg"
+    else
+        add_check_result "Vector PDF engine (landscape)" 0 "$g_msg"
+    fi
+else
+    add_check_result "Vector PDF engine (landscape)" 0 "Failed: $v_msg"
 fi
 
 echo ""

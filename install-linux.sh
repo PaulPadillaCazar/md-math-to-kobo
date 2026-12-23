@@ -217,7 +217,7 @@ if [[ "$SKIP_DEPS" -eq 0 ]]; then
 fi
 
 # Ensure repository scripts are executable
-for script_name in convert-to-kobo.sh install-linux.sh run-diagnostics.sh lib/paper_converter.py; do
+for script_name in convert-to-kobo.sh install-linux.sh run-diagnostics.sh lib/paper_converter.py lib/pdf_cropper.py; do
     if [[ -f "$SCRIPT_DIR/$script_name" ]]; then
         chmod +x "$SCRIPT_DIR/$script_name"
     fi
@@ -271,22 +271,32 @@ EOF
 chmod 755 "$PDF_MENU_FILE"
 echo "Installed Dolphin PDF Submenu: $PDF_MENU_FILE"
 
-# Non-fatal checks for optional journal PDF tools
+# Check built-in native vector PDF dependencies and optional k2pdfopt
+if command -v pdftoppm >/dev/null 2>&1; then
+    echo "pdftoppm found (built-in vector PDF engine): $(command -v pdftoppm)"
+else
+    echo ""
+    echo "Note: pdftoppm (poppler-utils) not found. Install it for built-in PDF column cropping/slicing."
+fi
+
+if python3 -c "from PIL import Image" >/dev/null 2>&1; then
+    echo "Python Pillow (PIL) found (built-in vector PDF engine)."
+else
+    echo ""
+    echo "Note: Python Pillow (python3-pillow) not found. Install it for built-in PDF column cropping/slicing."
+fi
+
 if command -v gs >/dev/null 2>&1; then
-    echo "Ghostscript found (for .eps -> .pdf figures): $(command -v gs)"
+    echo "Ghostscript found (for .eps -> .pdf figures & PDF normalization): $(command -v gs)"
 else
     echo ""
     echo "Note: Ghostscript ('gs') not found. Install it if you convert .tex papers with .eps figures."
 fi
 
 if command -v k2pdfopt >/dev/null 2>&1; then
-    echo "k2pdfopt found (for offline PDF reflow): $(command -v k2pdfopt)"
+    echo "k2pdfopt found (optional bitmap reflow engine): $(command -v k2pdfopt)"
 else
-    echo ""
-    echo "Note: k2pdfopt is not installed yet (needed for offline .pdf journal reflow & arXiv PDF fallback)."
-    echo "Because willus.com uses a human CAPTCHA, download the Linux 64-bit binary manually:"
-    echo "  1. Open https://www.willus.com/k2pdfopt/download/"
-    echo "  2. Run: mv ~/Downloads/k2pdfopt $BIN_DIR/k2pdfopt && chmod +x $BIN_DIR/k2pdfopt"
+    echo "Offline PDF conversion works out of the box via the built-in native vector engine (k2pdfopt is optional)."
 fi
 
 if [[ ":${PATH}:" != *":${BIN_DIR}:"* ]]; then

@@ -28,12 +28,9 @@ A lightweight, 100% local/account-free conversion toolkit for **Windows 11** and
    - **Terminal:**
      - Markdown: `convert-to-kobo path/to/notes.md` → `notes.pdf`
      - LaTeX / archive: `convert-to-kobo path/to/paper.tex` or `paper.tar.gz` → `paper-kobo.pdf`
-     - arXiv ID or URL: `convert-to-kobo 2301.12345` or `https://arxiv.org/abs/2301.12345` → `2301.12345-kobo.pdf` (auto-falls back to arXiv PDF + `k2pdfopt` if PDF-only or LaTeX fails)
+     - arXiv ID or URL: `convert-to-kobo 2301.12345` or `https://arxiv.org/abs/2301.12345` → `2301.12345-kobo.pdf` (auto-falls back to arXiv PDF via the built-in vector engine if PDF-only or LaTeX fails)
      - Journal PDF: `convert-to-kobo --preset reflow path/to/journal.pdf` → `journal-kobo.pdf`
-   - **Optional `k2pdfopt` setup (for offline PDF reflow & arXiv PDF fallback):** Because `willus.com` uses a human CAPTCHA, download the Linux 64-bit binary manually from https://www.willus.com/k2pdfopt/download/, then run:
-     ```bash
-     mv ~/Downloads/k2pdfopt ~/.local/bin/k2pdfopt && chmod +x ~/.local/bin/k2pdfopt
-     ```
+   - **Zero-download offline PDF engine:** Works **100% out of the box** using the built-in Native Vector PDF Engine (`pdftoppm` + `Pillow` + `Typst`), preserving crisp vector text, selectable PDF text, and plots while automatically detecting 2-column bands and slicing only on whitespace. Optional `k2pdfopt` is still supported via `--engine k2pdfopt` if you ever install it manually.
 
 ### Windows 11
 
@@ -79,7 +76,8 @@ A lightweight, 100% local/account-free conversion toolkit for **Windows 11** and
 ├── .gitignore                   # Ignores generated PDFs (except sample-test.pdf), temp dumps, and PNGs
 ├── kobo-libra.typ               # Typst header template (geometry, typography, math/table/code rules)
 ├── lib/
-│   └── paper_converter.py       # Cross-platform Python 3 stdlib core (md, tex/arXiv, EPS->PDF, k2pdfopt)
+│   ├── paper_converter.py       # Cross-platform Python 3 stdlib core (md, tex/arXiv, EPS->PDF, PDF engine routing)
+│   └── pdf_cropper.py           # Built-in native vector PDF column-cropper/slicer (pdftoppm + Pillow + Typst)
 ├── convert-to-kobo.sh           # Linux Bash wrapper (PATH setup, --gui feedback, CLI flags)
 ├── install-linux.sh             # User-local Pandoc/Typst installer, CLI symlink & Dolphin Service Menus
 ├── run-diagnostics.sh           # Linux automated diagnostic & regression test suite
@@ -185,10 +183,13 @@ convert-to-kobo --save-md --out-dir ~/Books https://arxiv.org/abs/2301.12345
 convert-to-kobo --save-md "/path/to/paper.tex"
 convert-to-kobo "/path/to/arxiv-source.tar.gz"
 
-# Reflow a journal PDF offline with k2pdfopt presets
+# Optimize a journal PDF offline (built-in native vector engine; zero extra downloads)
 convert-to-kobo --preset reflow "/path/to/journal.pdf"
 convert-to-kobo --preset native-2col "/path/to/journal.pdf"
 convert-to-kobo --preset landscape "/path/to/journal.pdf"
+
+# Force engine explicitly (auto | vector | k2pdfopt)
+convert-to-kobo --engine vector --preset reflow "/path/to/journal.pdf"
 
 # Disable automatic arXiv PDF fallback
 convert-to-kobo --no-fallback 2301.12345
@@ -239,8 +240,9 @@ Run the built-in test suite anytime you edit `kobo-libra.typ` or upgrade Pandoc/
 | :--- | :--- | :--- | :--- |
 | **Pandoc** | `3.14` (requires `3.14+`) | `winget install --exact --id JohnMacFarlane.Pandoc` | `./install-linux.sh` (installs to `~/.local/bin/pandoc`) |
 | **Typst** | `0.15.1` (`0.15+`) | `winget install --exact --id Typst.Typst` | `./install-linux.sh` (installs to `~/.local/bin/typst`) |
-| **Ghostscript** *(optional, `.eps` figures)* | `10.07+` | Usually preinstalled or via installer | `sudo dnf install ghostscript` (preinstalled on Fedora/Ultramarine) |
-| **k2pdfopt** *(optional, offline PDF reflow)* | Latest 64-bit | Manual download (`willus.com/k2pdfopt/download/`) | Manual download (`willus.com/k2pdfopt/download/`) → `~/.local/bin/k2pdfopt` |
+| **Ghostscript** *(optional, `.eps` figures & PDF norm)* | `10.07+` | Usually preinstalled or via installer | `sudo dnf install ghostscript` (preinstalled on Fedora/Ultramarine) |
+| **pdftoppm + Pillow** *(built-in PDF vector engine)* | System | Poppler + `pillow` | Preinstalled on Fedora/Ultramarine (`poppler-utils`, `python3-pillow`) |
+| **k2pdfopt** *(strictly optional bitmap reflow)* | Latest 64-bit | Manual download (`willus.com/k2pdfopt/download/`) | Optional; built-in vector engine works without it |
 
 > **Important Version Note:** Typst 0.15+ removed several older deprecated math symbol names (e.g., `sect`, `minus.circle`, `times.circle`) in favor of `inter`, `minus.o`, `times.o`. Keep Pandoc at **3.14+** so its LaTeX-to-Typst math converter emits Typst 0.15-compatible symbols.
 
