@@ -96,6 +96,8 @@
 
   // 4. Headings: clear hierarchy, pure black, never orphaned at page bottom
   set heading(numbering: sectionnumbering)
+  show heading.where(level: 4): set heading(numbering: none)
+  show heading.where(level: 5): set heading(numbering: none)
   show heading: it => {
     set par(justify: false, leading: 0.55em)
     set text(fill: rgb("#000000"), weight: "bold", hyphenate: false)
@@ -176,7 +178,7 @@
   }
   show table.cell.where(y: 0): set text(weight: "bold")
 
-  // 9. Images, figures & subfigures: crisp numbering (Figure 1a, 1b, 1, 2) without inflating global counter
+  // 9. Images, figures, subfigures & algorithms: crisp numbering without inflating global counter
   set image(width: auto)
   let _subfig-num(_) = {
     let parent = counter(figure.where(kind: image)).get().first()
@@ -186,6 +188,21 @@
   show figure.where(kind: "kobo-subfig"): set figure(supplement: [Figure], numbering: _subfig-num)
   show figure.where(kind: "kobo-subfig"): set block(breakable: false, below: 0.8em)
   show figure.where(kind: "kobo-subfig"): set image(width: 88%)
+  show figure.where(kind: "kobo-alg"): set block(breakable: true, above: 0.9em, below: 0.9em)
+  show figure.where(kind: "kobo-alg"): set figure.caption(position: top)
+  show figure.where(kind: "kobo-alg"): it => {
+    set text(size: 8.6pt)
+    set par(leading: 0.5em, spacing: 0.35em)
+    show figure.caption: cap => block(
+      width: 100%,
+      inset: (bottom: 0.25em),
+      stroke: (bottom: 0.5pt + rgb("#000000")),
+      align(left)[
+        #strong[#cap.supplement #context cap.counter.display(cap.numbering):] #cap.body
+      ],
+    )
+    it
+  }
   show ref: it => {
     if it.element != none and it.element.func() == figure and it.element.kind == "kobo-subfig" {
       let loc = it.element.location()
@@ -275,15 +292,25 @@
       #if authors != none and authors != () and authors != [] {
         let count = authors.len()
         let ncols = calc.min(count, 2)
-        grid(
-          columns: (1fr,) * ncols,
-          row-gutter: 0.6em,
-          ..authors.map(author => align(center)[
-            #if author.at("name", default: none) != none [#text(size: 9.5pt)[#author.name]]
-            #if author.at("affiliation", default: none) != none and author.affiliation != "" and author.affiliation != [] [ \ #text(size: 8.5pt)[#author.affiliation]]
-            #if author.at("email", default: none) != none and author.email != "" and author.email != [] [ \ #text(size: 8.5pt)[#author.email]]
-          ])
-        )
+        let nrows = calc.ceil(count / ncols)
+        block(below: 0.45em)[
+          #for r in range(nrows) {
+            let start = r * ncols
+            let end = calc.min(start + ncols, count)
+            let row-authors = authors.slice(start, end)
+            let row-cols = if row-authors.len() == 1 { (1fr,) } else { (1fr,) * row-authors.len() }
+            grid(
+              columns: row-cols,
+              gutter: 0.5em,
+              ..row-authors.map(author => align(center)[
+                #if author.at("name", default: none) != none [#text(size: 9pt)[#author.name]]
+                #if author.at("affiliation", default: none) != none and author.affiliation != "" and author.affiliation != [] [ \ #text(size: 8pt)[#author.affiliation]]
+                #if author.at("email", default: none) != none and author.email != "" and author.email != [] [ \ #text(size: 8pt)[#author.email]]
+              ])
+            )
+            if r < nrows - 1 { v(0.25em) }
+          }
+        ]
       }
 
       #if date != none {
@@ -291,9 +318,9 @@
       }
 
       #if abstract != none {
-        block(inset: (x: 0.45em, y: 0.3em), stroke: (y: 0.4pt + rgb("#000000")), breakable: false)[
+        block(inset: (x: 0.45em, y: 0.35em), stroke: (y: 0.4pt + rgb("#000000")), breakable: false)[
           #set par(leading: 0.45em, spacing: 0.42em)
-          #if abstract-title != none [#text(weight: "bold", size: 7.9pt)[#abstract-title] #h(0.4em)]
+          #if abstract-title != none [#box(inset: (right: 0.5em))[#text(weight: "bold", size: 7.9pt)[#abstract-title]]]
           #text(size: 7.9pt)[#abstract]
         ]
       }

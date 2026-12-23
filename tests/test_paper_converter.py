@@ -535,6 +535,231 @@ class TestRound3ConsistencyTransforms(unittest.TestCase):
             self.assertIn("\\cite[p. 4]{KLein}", prep_text)
 
 
+class TestMultiDomainHardening(unittest.TestCase):
+    def test_normalize_latex_crossrefs(self) -> None:
+        tex = (
+            "See \\eqref{eq:a}, \\cref{eq:b}, \\Cref{sec:intro}, "
+            "\\cref{fig:one,tab:two}, and \\autoref{eq:c} / \\autoref{fig:three}."
+        )
+        out = pc._normalize_latex_crossrefs(tex)
+        self.assertIn("(\\ref{eq:a})", out)
+        self.assertIn("Eq. (\\ref{eq:b})", out)
+        self.assertIn("Section \\ref{sec:intro}", out)
+        self.assertIn("Figure \\ref{fig:one} and Table \\ref{tab:two}", out)
+        self.assertIn("(\\ref{eq:c})", out)
+        self.assertIn("\\ref{fig:three}", out)
+
+    def test_normalize_texmath_packages_and_table_star(self) -> None:
+        tex = (
+            "\\usepackage{physics}\n"
+            "\\newcommand{\\lowtilde}[1]{\\accentset{\\sim}{#1}}\n"
+            "\\renewcommand\\Authands{ and }\n"
+            "\\begin{document}\n"
+            "$\\lowtilde{x} \\coloneqq \\mathbbm{1} + \\bm{v} + \\bra{\\psi}\\ket{\\phi} + "
+            "\\ketbra{a}{b} + \\braket{u}{v} + \\nicefrac{1}{2} + \\cancel{z} + \\SI{5}{ms} + "
+            "\\underaccent{\\bar}{w} + \\vphantom{X}$\n"
+            "\\begin{aligned}[t] a &= b \\end{aligned}\n"
+            "\\begin{subequations}\\label{eq:sub}\\begin{equation} x=1 \\end{equation}\\end{subequations}\n"
+            "\\begin{widetext}\\begin{ruledtabular}\\begin{table*}"
+            "\\resizebox{\\linewidth}{!}{\\begin{tabular}{c}a\\\\\\thickhline b\\end{tabular}}"
+            "\\end{table*}\\end{ruledtabular}\\end{widetext}\n"
+            "\\begin{figure*}\\mbox{\\includegraphics{fig1.png}}\\end{figure*}\n"
+            "\\begin{wrapfigure}{r}{0.3\\textwidth}\\includegraphics{fig2.png}\\end{wrapfigure}\n"
+            "\\end{document}\n"
+        )
+        out = pc._normalize_texmath_packages(tex)
+        self.assertIn("\\tilde{#1}", out)
+        self.assertIn(":=", out)
+        self.assertIn("\\mathbf{1}", out)
+        self.assertIn("\\boldsymbol{v}", out)
+        self.assertIn("\\langle \\psi |", out)
+        self.assertIn("| \\phi \\rangle", out)
+        self.assertIn("| a \\rangle\\langle b |", out)
+        self.assertIn("\\langle u | v \\rangle", out)
+        self.assertIn("{1}/{2}", out)
+        self.assertIn("5\\,\\mathrm{ms}", out)
+        self.assertIn("\\underset{\\bar}{w}", out)
+        self.assertNotIn("\\vphantom", out)
+        self.assertNotIn("\\Authands", out)
+        self.assertNotIn("\\begin{aligned}[t]", out)
+        self.assertIn("\\begin{aligned}", out)
+        self.assertNotIn("\\begin{subequations}", out)
+        self.assertIn("\\label{eq:sub}", out)
+        self.assertNotIn("\\begin{widetext}", out)
+        self.assertNotIn("\\begin{ruledtabular}", out)
+        self.assertNotIn("\\begin{table*}", out)
+        self.assertIn("\\begin{table}", out)
+        self.assertNotIn("\\begin{figure*}", out)
+        self.assertIn("\\begin{figure}", out)
+        self.assertNotIn("\\begin{wrapfigure}", out)
+        self.assertNotIn("\\resizebox", out)
+        self.assertNotIn("\\thickhline", out)
+        self.assertIn("\\hline", out)
+        self.assertNotIn("\\mbox{", out)
+
+    def test_hoist_caption_labels(self) -> None:
+        tex = "\\caption{My figure with $x^2$.\\label{fig:cap}} \\end{figure}\n"
+        out = pc._hoist_caption_labels(tex)
+        self.assertEqual(out, "\\caption{My figure with $x^2$.}\\label{fig:cap} \\end{figure}\n")
+
+    def test_algorithms_keywords_and_rewrite(self) -> None:
+        tex = (
+            "\\begin{IEEEkeywords}control; koopman\\end{IEEEkeywords}\n"
+            "\\begin{algorithm}[t]\n"
+            "\\caption{Fit model}\\label{alg:fit}\n"
+            "\\begin{algorithmic}[1]\n"
+            "\\Statex \\textbf{Require:} data\n"
+            "\\State Compute $A$\n"
+            "\\State Return $A$\n"
+            "\\end{algorithmic}\n"
+            "\\end{algorithm}\n"
+        )
+        norm = pc._normalize_algorithms_and_keywords(tex)
+        self.assertIn("\\textbf{Keywords:} control; koopman", norm)
+        self.assertIn("KOBOALGSTART", norm)
+        self.assertIn("KOBOALGLABEL alg:fit", norm)
+        self.assertIn("KOBOALGCAPTION Fit model", norm)
+        self.assertIn("\\textbf{1:}~Compute", norm)
+        self.assertIn("\\textbf{2:}~Return", norm)
+
+        typ = (
+            "KOBOALGSTART\nKOBOALGLABEL alg:fit\n\nKOBOALGCAPTION Fit model\n\n"
+            "Require: data\n\n1: Compute $A$\nKOBOALGEND\n"
+        )
+        rewritten = pc._rewrite_algorithm_blocks(typ)
+        self.assertIn('kind: "kobo-alg"', rewritten)
+        self.assertIn("supplement: [Algorithm]", rewritten)
+        self.assertIn("caption: [Fit model]", rewritten)
+        self.assertIn("<alg:fit>", rewritten)
+
+    def test_clean_natbib_label(self) -> None:
+        self.assertEqual(
+            pc._clean_natbib_label("Allen-Zhu \\& Li(2020{\\natexlab{a}})Allen-Zhu and Li"),
+            "Allen-Zhu & Li, 2020a",
+        )
+        self.assertEqual(
+            pc._clean_natbib_label("Radford et~al.({\\natexlab{b}})Radford, Wu, and Sutskever"),
+            "Radford et al., n.d. b",
+        )
+        self.assertEqual(
+            pc._clean_natbib_label("Brown et~al.(2020)Brown, Mann, and Amodei"),
+            "Brown et al., 2020",
+        )
+
+    def test_negative_math_kern_collapse(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            work = pathlib.Path(td)
+            tex = work / "kern.tex"
+            tex.write_text(
+                "\\documentclass{article}\\begin{document}\n"
+                "$\\delta_{1,k\\!\\!\\!\\!\\!\\mod\\!2}$\n"
+                "\\end{document}\n",
+                encoding="utf-8",
+            )
+            prep, _, _ = pc.prepare_tex_for_pandoc(tex, work)
+            prep_text = prep.read_text(encoding="utf-8")
+            self.assertNotIn("\\!\\!", prep_text)
+            self.assertIn("\\mod", prep_text)
+
+    def test_syntax_aware_dedup_typst_labels(self) -> None:
+        body = (
+            "Open interval [0, 1) with prose.\n"
+            "#link(<eq:foo>)[\\[eq:foo\\]]\n"
+            "$ x = 1 $ <eq:foo>\n"
+            "#figure([a], kind: image) <fig:a>\n"
+            "#figure([b], kind: image) <fig:a>\n"
+        )
+        deduped, seen = pc._dedup_typst_labels(body)
+        self.assertIn("eq:foo", seen)
+        self.assertIn("fig:a", seen)
+        self.assertIn("#link(<eq:foo>)", deduped)
+        self.assertEqual(deduped.count("<eq:foo>"), 2)  # 1 arg + 1 def
+        self.assertEqual(deduped.count("<fig:a>"), 1)
+
+    def test_postprocess_header_metadata_ieee_and_multiline_emails(self) -> None:
+        ieee_hdr = (
+            "#show: doc => conf(\n"
+            '  authors: (\n    ( name: [Alex Erdin \\ Timm Faulwasser #footnote[e-mail: a\\@tuhh.de]], affiliation: "", email: "" )\n  ),\n'
+            "  doc,\n)\n"
+        )
+        out_ieee = pc._postprocess_header_metadata(ieee_hdr)
+        self.assertIn("Alex Erdin", out_ieee)
+        self.assertIn('affiliation: ""', out_ieee)
+
+        lora_hdr = (
+            "#show: doc => conf(\n"
+            "  authors: (\n"
+            '    ( name: [Edward Hu , Yelong Shen \\ Microsoft \\ `{a, b,` \\ `c, d}@microsoft.com` \\ (Version 2)], affiliation: "", email: "" )\n'
+            "  ),\n"
+            "  doc,\n)\n"
+        )
+        out_lora = pc._postprocess_header_metadata(lora_hdr)
+        self.assertIn("name: [Edward Hu, Yelong Shen]", out_lora)
+        self.assertIn("affiliation: [Microsoft \\ (Version 2)]", out_lora)
+        self.assertIn("email: [`{a, b,` \\ `c, d}@microsoft.com`]", out_lora)
+
+    def test_lua_filter_no_double_parens(self) -> None:
+        if not shutil.which("pandoc"):
+            self.skipTest("pandoc not installed")
+        import subprocess
+
+        tex = "\\documentclass{article}\\usepackage{hyperref}\\begin{document}See (\\ref{eq:x}).\\begin{equation}x=1\\label{eq:x}\\end{equation}\\end{document}\n"
+        res = subprocess.run(
+            ["pandoc", "-f", "latex", "-t", "typst", f"--lua-filter={pc.LUA_FILTER_PATH}"],
+            input=tex,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res.returncode, 0)
+        self.assertIn("(@eq:x)", res.stdout)
+        self.assertNotIn("((@eq:x))", res.stdout)
+
+    def test_quality_report_and_option_c_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out_pdf = pathlib.Path(td) / "2006.11239-kobo.pdf"
+            template = REPO_ROOT / "kobo-libra.typ"
+
+            qr = pc.evaluate_latex_conversion_quality(
+                dropped_tikz=2,
+                final_typ="Abstract\n1 Intro\n$$\\begin{equation}x\\end{equation}$$ [eq:missing]",
+                pandoc_stderr="[WARNING] Could not convert TeX math foo\n",
+                output_pdf=out_pdf,
+            )
+            self.assertTrue(qr.needs_fallback(8.0))
+            self.assertFalse(qr.needs_fallback(0.0))
+            self.assertEqual(qr.dropped_tikz, 2)
+            self.assertEqual(qr.math_warnings, 1)
+
+            def fake_download(url: str, dest: pathlib.Path, timeout: int = 60) -> pathlib.Path:
+                if "e-print" in url:
+                    dest.write_bytes(b"\\documentclass{article}\\begin{document}ok\\end{document}")
+                else:
+                    dest.write_bytes(b"%PDF-1.7\nfallback pdf")
+                return dest
+
+            def fake_convert_tex(extract_dir, out_p, tpl, save_md, root_tex_override=None, quality_out=None):
+                if quality_out is not None:
+                    quality_out.append(pc.ConversionQualityReport(score=5.0, dropped_tikz=2))
+
+            with mock.patch.object(pc, "download_url", side_effect=fake_download), \
+                 mock.patch.object(pc, "convert_tex_directory", side_effect=fake_convert_tex), \
+                 mock.patch.object(pc, "run_pdf_optimization") as mock_opt:
+                pc.convert_arxiv("2006.11239", out_pdf, template, preset="reflow", save_md=False, no_fallback=False, min_quality=8.0)
+                mock_opt.assert_called_once()
+
+            with mock.patch.object(pc, "download_url", side_effect=fake_download), \
+                 mock.patch.object(pc, "convert_tex_directory", side_effect=fake_convert_tex), \
+                 mock.patch.object(pc, "run_pdf_optimization") as mock_opt:
+                pc.convert_arxiv("2006.11239", out_pdf, template, preset="reflow", save_md=False, no_fallback=False, min_quality=0.0)
+                mock_opt.assert_not_called()
+
+            with mock.patch.object(pc, "download_url", side_effect=fake_download), \
+                 mock.patch.object(pc, "convert_tex_directory", side_effect=fake_convert_tex), \
+                 mock.patch.object(pc, "run_pdf_optimization") as mock_opt:
+                pc.convert_arxiv("2006.11239", out_pdf, template, preset="reflow", save_md=False, no_fallback=True, min_quality=8.0)
+                mock_opt.assert_not_called()
+
+
 class TestSamplePaperIntegration(unittest.TestCase):
     def test_sample_paper_tex_with_save_md(self) -> None:
         pc.ensure_local_bin_on_path()

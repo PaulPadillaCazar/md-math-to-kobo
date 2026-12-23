@@ -40,6 +40,7 @@ Options:
   -o, --out-dir <d> Write generated PDF(s) to directory <d>
   --save-md         Also export Markdown (<name>-kobo.md) for .tex / arXiv inputs
   --no-fallback     Do not fall back to arXiv PDF optimization if .tex source is missing/fails
+  --min-quality <n> Minimum LaTeX->Typst quality score 0-10 (default: 8.0; 0 disables fallback)
   --gui             Show desktop notifications (notify-send) on success and a dialog
                     (kdialog/zenity) on error (used by Dolphin Service Menus)
   -h, --help        Show this help message and exit
@@ -52,7 +53,7 @@ while [[ $# -gt 0 ]]; do
             GUI_MODE=1
             shift
             ;;
-        --preset|--engine|-o|--out-dir)
+        --preset|--engine|--min-quality|-o|--out-dir)
             if [[ $# -lt 2 || -z "${2:-}" ]]; then
                 echo "Error: $1 requires a value." >&2
                 exit 1
@@ -60,7 +61,7 @@ while [[ $# -gt 0 ]]; do
             PASS_ARGS+=("$1" "$2")
             shift 2
             ;;
-        --preset=*|--engine=*|--out-dir=*)
+        --preset=*|--engine=*|--min-quality=*|--out-dir=*)
             PASS_ARGS+=("$1")
             shift
             ;;

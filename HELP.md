@@ -77,8 +77,8 @@ convert-to-kobo --save-md -o ~/Books/Kobo 1706.03762
 ### Automatic fallback for PDF-only or exotic LaTeX papers
 Some arXiv papers have no `.tex` source (PDF-only) or use heavy TikZ/custom macros that cannot be parsed by Pandoc. By default:
 1. `convert-to-kobo` tries compiling the arXiv `.tex` source first for the cleanest re-typeset Kobo typography.
-2. If `.tex` source is missing or fails to compile, it automatically prints a `[notice]`, fetches the arXiv PDF, and runs the **built-in native vector PDF engine** so you still get a readable Kobo PDF.
-3. To fail immediately instead of falling back (useful when debugging `.tex` errors), pass `--no-fallback`:
+2. If `.tex` source is missing, fails to compile, or scores below `--min-quality` (default `8.0` — e.g., due to dropped inline TikZ/PGFPlots diagrams or unparsed math warnings), it automatically prints a `[notice]`, fetches the arXiv PDF, and runs the **built-in native vector PDF engine** so you still get a complete, readable Kobo PDF. (Local `.tex`/`.tar.gz` conversions keep the Typst PDF and print a `[warning]` suggesting the compiled PDF instead.)
+3. To fail immediately / disable quality-gated fallback (useful when debugging `.tex` errors), pass `--no-fallback` or `--min-quality 0`:
    ```bash
    convert-to-kobo --no-fallback 1706.03762
    ```
@@ -136,7 +136,8 @@ Run `convert-to-kobo --help` anytime to see the full reference:
 | `--engine <auto\|vector\|k2pdfopt>` | PDF engine selection (default: `auto` — uses built-in native vector engine unless `k2pdfopt` is installed and `reflow` is chosen). |
 | `-o`, `--out-dir <dir>` | Write generated PDFs (and optional `.md` exports) into `<dir>`. |
 | `--save-md` | Also save `<name>-kobo.md` when converting `.tex`, archive, or arXiv inputs. |
-| `--no-fallback` | Disable automatic arXiv PDF fallback if `.tex` source is missing or fails to compile. |
+| `--no-fallback` | Disable automatic arXiv PDF fallback if `.tex` source is missing, fails, or scores below `--min-quality`. |
+| `--min-quality <0-10>` | Minimum LaTeX → Typst quality score before warning / arXiv PDF fallback (default: `8.0`; `0` disables). |
 | `--gui` | Used by Dolphin Service Menus (`notify-send` on success, `kdialog` on error). |
 | `-h`, `--help` | Show CLI usage help. |
 

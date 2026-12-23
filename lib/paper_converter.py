@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 import gzip
 import os
 import pathlib
@@ -54,7 +55,7 @@ INPUT_CMD_RE = re.compile(r"\\(?:input|include)\s*\{([^{}]+)\}")
 THEBIB_RE = re.compile(r"\\begin\{thebibliography\}\s*(?:\{[^{}]*\})?(.*?)\\end\{thebibliography\}", re.DOTALL)
 BIBITEM_RE = re.compile(r"\\bibitem(?:\[([^\]]*)\])?\s*\{([^{}]+)\}")
 CITE_CMD_RE = re.compile(
-    r"\\(?:cite|citep|citet|citealp|citealt|Cite|Citep|Citet)(?:\s*\*)?(?:\[([^\]]*)\])?(?:\[([^\]]*)\])?\s*\{([^{}]+)\}"
+    r"\\(?:cite|citep|citet|citealp|citealt|citeauthor|citefullauthor|citeyear|citeyearpar|citenum|citetext|Cite|Citep|Citet|Citeauthor)(?:\s*\*)?(?:\[([^\]]*)\])?(?:\[([^\]]*)\])?\s*\{([^{}]+)\}"
 )
 EQNARRAY_RE = re.compile(r"\\begin\{eqnarray(\*?)\}(.*?)\\end\{eqnarray\1\}", re.DOTALL)
 EQNARRAY_ALIGN_RE = re.compile(r"&\s*([=<>]|\\[A-Za-z]+)\s*&")
@@ -76,6 +77,75 @@ NESTED_MATH_ENVS = {"array", "matrix", "bmatrix", "pmatrix", "vmatrix", "Vmatrix
 
 NEGATIVE_TEX_NAME_TOKENS = ("supp", "supplement", "appendix", "response", "rebuttal", "slides", "beamer")
 PREFERRED_TEX_NAMES = ("main.tex", "paper.tex", "ms.tex", "article.tex", "manuscript.tex")
+
+DEFAULT_MIN_QUALITY = 8.0
+LUA_FILTER_PATH = pathlib.Path(__file__).resolve().parent / "kobo_latex.lua"
+TIKZ_ENV_RE = re.compile(r"\\begin\{(?:tikzpicture|axis|circuitikz)\}")
+PANDOC_MATH_WARN_RE = re.compile(r"\[WARNING\]\s+Could not convert TeX math", re.IGNORECASE)
+
+CLEVEREF_PREFIX_MAP = {
+    "eq": ("Eq.", "Equation", True),
+    "eqn": ("Eq.", "Equation", True),
+    "fig": ("Figure", "Figure", False),
+    "tab": ("Table", "Table", False),
+    "tbl": ("Table", "Table", False),
+    "sec": ("Section", "Section", False),
+    "subsec": ("Section", "Section", False),
+    "subsubsec": ("Section", "Section", False),
+    "app": ("Appendix", "Appendix", False),
+    "alg": ("Algorithm", "Algorithm", False),
+    "thm": ("Theorem", "Theorem", False),
+    "th": ("Theorem", "Theorem", False),
+    "lem": ("Lemma", "Lemma", False),
+    "prop": ("Proposition", "Proposition", False),
+    "def": ("Definition", "Definition", False),
+    "defn": ("Definition", "Definition", False),
+    "cor": ("Corollary", "Corollary", False),
+    "rem": ("Remark", "Remark", False),
+    "assump": ("Assumption", "Assumption", False),
+    "asm": ("Assumption", "Assumption", False),
+}
+
+ACCENTSET_SHIMS = {
+    r"\sim": r"\tilde",
+    r"\hat": r"\hat",
+    r"\bar": r"\bar",
+    r"\dot": r"\dot",
+    r"\ddot": r"\ddot",
+    r"\circ": r"\mathring",
+}
+
+@dataclass
+class ConversionQualityReport:
+    """Deterministic 0-10 health score for a LaTeX -> Typst -> PDF conversion."""
+
+    score: float
+    dropped_tikz: int = 0
+    math_warnings: int = 0
+    raw_tex_leaks: int = 0
+    unresolved_refs: int = 0
+    broken_cites: int = 0
+    order_ok: bool = True
+
+    def needs_fallback(self, min_quality: float) -> bool:
+        return min_quality > 0 and (self.score < min_quality or self.dropped_tikz > 0)
+
+    def summary(self) -> str:
+        reasons: list[str] = []
+        if self.dropped_tikz:
+            reasons.append(f"{self.dropped_tikz} inline TikZ/PGFPlots diagram(s) dropped")
+        if self.math_warnings:
+            reasons.append(f"{self.math_warnings} Pandoc math warning(s)")
+        if self.raw_tex_leaks:
+            reasons.append(f"{self.raw_tex_leaks} raw TeX leak(s)")
+        if self.unresolved_refs:
+            reasons.append(f"{self.unresolved_refs} unresolved ref(s)")
+        if self.broken_cites:
+            reasons.append(f"{self.broken_cites} broken citation(s)")
+        if not self.order_ok:
+            reasons.append("title/abstract/section order inverted")
+        detail = ", ".join(reasons) if reasons else "clean"
+        return f"quality {self.score:.1f}/10 ({detail})"
 
 K2PDFOPT_HELP_MSG = (
     "k2pdfopt was not found on PATH.\n"
@@ -442,6 +512,432 @@ def _strip_tex_comments_multiline(text: str) -> str:
     return "".join(out)
 
 
+def _skip_ws_and_optional_bracket(text: str, pos: int) -> int:
+    n = len(text)
+    i = pos
+    while i < n and text[i] in " \t\r\n":
+        i += 1
+    if i < n and text[i] == "[":
+        close = _find_matching_bracket(text, i)
+        if close != -1:
+            i = close + 1
+            while i < n and text[i] in " \t\r\n":
+                i += 1
+    return i
+
+
+def _replace_macro_nargs(
+    text: str,
+    macro_name: str,
+    nargs: int,
+    repl_fn,
+    allow_star: bool = False,
+    skip_optional: bool = False,
+) -> str:
+    """Replace \\macro_name{arg1}...{argN} using balanced brace matching."""
+    pattern = re.compile(rf"\\{re.escape(macro_name)}(?![A-Za-z])" + (r"(\*?)" if allow_star else ""))
+    out: list[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        m = pattern.search(text, pos)
+        if not m:
+            out.append(text[pos:])
+            break
+        i = m.end()
+        if skip_optional:
+            i = _skip_ws_and_optional_bracket(text, i)
+        args: list[str] = []
+        ok = True
+        for _ in range(nargs):
+            while i < n and text[i] in " \t\r\n":
+                i += 1
+            if i >= n or text[i] != "{":
+                ok = False
+                break
+            close = _find_matching_brace(text, i)
+            if close == -1:
+                ok = False
+                break
+            args.append(text[i + 1 : close])
+            i = close + 1
+        if not ok:
+            out.append(text[pos : m.end()])
+            pos = m.end()
+            continue
+        out.append(text[pos : m.start()])
+        out.append(repl_fn(*args))
+        pos = i
+    return "".join(out)
+
+
+def _replace_macro_1arg(text: str, macro_name: str, repl_fn, allow_star: bool = False, skip_optional: bool = False) -> str:
+    return _replace_macro_nargs(text, macro_name, 1, repl_fn, allow_star=allow_star, skip_optional=skip_optional)
+
+
+def _replace_macro_2arg(text: str, macro_name: str, repl_fn, allow_star: bool = False, skip_optional: bool = False) -> str:
+    return _replace_macro_nargs(text, macro_name, 2, repl_fn, allow_star=allow_star, skip_optional=skip_optional)
+
+
+def _replace_macro_3arg(text: str, macro_name: str, repl_fn, allow_star: bool = False, skip_optional: bool = False) -> str:
+    return _replace_macro_nargs(text, macro_name, 3, repl_fn, allow_star=allow_star, skip_optional=skip_optional)
+
+
+def _format_cleveref_keys(raw_keys: str, capitalize: bool) -> str:
+    keys = [k.strip() for k in raw_keys.split(",") if k.strip()]
+    if not keys:
+        return ""
+    formatted: list[str] = []
+    for k in keys:
+        prefix = k.split(":", 1)[0].lower() if ":" in k else ""
+        spec = CLEVEREF_PREFIX_MAP.get(prefix)
+        if spec:
+            short_lbl, cap_lbl, wrap_parens = spec
+            lbl = cap_lbl if capitalize else short_lbl
+            if wrap_parens:
+                formatted.append(f"{lbl} (\\ref{{{k}}})")
+            else:
+                formatted.append(f"{lbl} \\ref{{{k}}}")
+        else:
+            formatted.append(f"\\ref{{{k}}}")
+    if len(formatted) == 1:
+        return formatted[0]
+    if len(formatted) == 2:
+        return f"{formatted[0]} and {formatted[1]}"
+    return ", ".join(formatted[:-1]) + f", and {formatted[-1]}"
+
+
+def _normalize_latex_crossrefs(content: str) -> str:
+    r"""Normalize \eqref, \cref, \Cref, and \autoref so Pandoc never emits broken #link(<lbl>)[\[lbl\]]."""
+    content = _replace_macro_1arg(content, "eqref", lambda k: f"(\\ref{{{k.strip()}}})")
+    content = _replace_macro_1arg(content, "cref", lambda ks: _format_cleveref_keys(ks, capitalize=False))
+    content = _replace_macro_1arg(content, "Cref", lambda ks: _format_cleveref_keys(ks, capitalize=True))
+    content = _replace_macro_1arg(
+        content,
+        "autoref",
+        lambda k: (
+            f"(\\ref{{{k.strip()}}})"
+            if k.strip().split(":", 1)[0].lower() in ("eq", "eqn")
+            else f"\\ref{{{k.strip()}}}"
+        ),
+    )
+    return content
+
+
+def _custom_defined_macros(content: str) -> set[str]:
+    """Return macro names explicitly defined via \\newcommand/\\renewcommand/\\def in preamble."""
+    names: set[str] = set()
+    m_doc = re.search(r"\\begin\{document\}", content)
+    preamble = content[: m_doc.start()] if m_doc else content
+    for m in re.finditer(r"\\(?:re)?newcommand\*?\s*\{\\([A-Za-z]+)\}", preamble):
+        names.add(m.group(1))
+    for m in re.finditer(r"\\(?:re)?newcommand\*?\s*\\([A-Za-z]+)", preamble):
+        names.add(m.group(1))
+    for m in re.finditer(r"\\def\s*\\([A-Za-z]+)", preamble):
+        names.add(m.group(1))
+    return names
+
+
+def _uses_package(content: str, pkg_name: str) -> bool:
+    for m in re.finditer(r"\\usepackage(?:\[[^\]]*\])?\{([^}]+)\}", content):
+        pkgs = [p.strip() for p in m.group(1).split(",")]
+        if pkg_name in pkgs:
+            return True
+    return False
+
+
+def _normalize_texmath_packages(content: str) -> str:
+    """Declarative compatibility layer for LaTeX packages unsupported by Pandoc texmath.
+
+    Runs across BOTH preamble (macro definitions like \\newcommand{\\lowtilde}[1]{\\accentset{\\sim}{#1}})
+    and document body so expanded user macros parse cleanly.
+    """
+    custom_macros = _custom_defined_macros(content)
+    has_physics = _uses_package(content, "physics")
+
+    # 1. Remove harmless / problematic preamble & layout directives
+    content = re.sub(r"\\IEEEoverridecommandlockouts\b", "", content)
+    content = re.sub(r"\\iclrfinalcopy\b", "", content)
+    content = re.sub(r"\\allowdisplaybreaks(?:\s*\[[^\]]*\])?", "", content)
+    content = _replace_macro_1arg(content, "typeout", lambda _: "")
+    # Strip optional placement args `[t]`/`[b]`/`[c]` on aligned/gathered/array inside math
+    # (Pandoc emits literal `[t]` text in Typst output otherwise).
+    content = re.sub(r"(\\begin\{(?:aligned|gathered|alignedat)\})\s*\[[tbc]\]", r"\1", content)
+    # Strip authblk formatting redefinitions like `\renewcommand\Authands{ and }` (trips Pandoc)
+    content = re.sub(
+        r"\\(?:re)?newcommand\*?\s*(?:\{\\Auth(?:ands|sep|font|affil)\}|\\Auth(?:ands|sep|font|affil))\s*\{[^{}]*\}",
+        "",
+        content,
+    )
+    # Strip phantom sizing helpers unsupported by Pandoc texmath
+    content = _replace_macro_1arg(content, "vphantom", lambda _: "")
+    content = _replace_macro_1arg(content, "hphantom", lambda _: "")
+    content = _replace_macro_1arg(content, "phantom", lambda _: "")
+    # Unwrap \resizebox{w}{h}{body} and \scalebox{s}[...]{body} so tables/figures stay native
+    content = _replace_macro_3arg(content, "resizebox", lambda _w, _h, body: body, allow_star=True)
+    content = _replace_macro_2arg(content, "scalebox", lambda _s, body: body)
+    # Unwrap \mbox{...} when it wraps \includegraphics (common in RevTeX papers)
+    content = _replace_macro_1arg(
+        content,
+        "mbox",
+        lambda body: body if "\\includegraphics" in body else f"\\mbox{{{body}}}",
+    )
+    # Normalize two-column float envs (table*/figure*) -> table/figure:
+    # single-column Kobo has no column-spanning floats, and Pandoc 3.14 drops BOTH \caption and \label on table*.
+    content = re.sub(r"\\(begin|end)\{table\*\}", r"\\\1{table}", content)
+    content = re.sub(r"\\(begin|end)\{figure\*\}", r"\\\1{figure}", content)
+    # Normalize wrapfigure/wrapfloat -> standard figure so captions/labels stay attached
+    content = re.sub(
+        r"\\begin\{wrapfigure\}(?:\[[^\]]*\])?\{[^{}]*\}(?:\[[^\]]*\])?\{[^{}]*\}",
+        r"\\begin{figure}",
+        content,
+    )
+    content = re.sub(r"\\end\{wrapfigure\}", r"\\end{figure}", content)
+    # Remove \newcommand{\thickhline}{...} so Pandoc doesn't choke on \noalign{\hrule ...}
+    content = re.sub(
+        r"\\(?:re)?newcommand\*?\s*\{\\thickhline\}\s*\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}",
+        "",
+        content,
+    )
+    content = re.sub(r"\\thickhline\b", r"\\hline", content)
+    content = re.sub(r"\\hdashline\b", r"\\hline", content)
+    content = _replace_macro_1arg(content, "cdashline", lambda _: "")
+
+    # 2. accents package: \accentset / \underaccent
+    def _shim_accentset(acc: str, base: str) -> str:
+        acc_s = acc.strip()
+        base_s = base.strip()
+        if acc_s in ACCENTSET_SHIMS:
+            return f"{ACCENTSET_SHIMS[acc_s]}{{{base_s}}}"
+        return f"\\overset{{{acc_s}}}{{{base_s}}}"
+
+    content = _replace_macro_2arg(content, "accentset", _shim_accentset)
+    content = _replace_macro_2arg(content, "underaccent", lambda acc, base: f"\\underset{{{acc.strip()}}}{{{base.strip()}}}")
+
+    # 3. mathtools
+    content = re.sub(r"\\coloneqq\b", ":=", content)
+    content = re.sub(r"\\eqqcolon\b", "=:", content)
+    content = re.sub(r"\\Coloneqq\b", "::=", content)
+    content = re.sub(r"\\begin\{dcases\*?\}", r"\\begin{cases}", content)
+    content = re.sub(r"\\end\{dcases\*?\}", r"\\end{cases}", content)
+    content = re.sub(r"\\begin\{cases\*\}", r"\\begin{cases}", content)
+    content = re.sub(r"\\end\{cases\*\}", r"\\end{cases}", content)
+    content = _replace_macro_3arg(content, "prescript", lambda sup, sub, base: f"{{}}^{{{sup}}}_{{{sub}}}{{{base}}}")
+
+    # 4. bbm / dsfont
+    for pkg_macro in ("mathbbm", "mathds"):
+        content = _replace_macro_1arg(
+            content,
+            pkg_macro,
+            lambda x: r"\mathbf{1}" if x.strip() == "1" else f"\\mathbb{{{x}}}",
+        )
+
+    # 5. bm
+    content = _replace_macro_1arg(content, "bm", lambda x: f"\\boldsymbol{{{x}}}")
+    content = _replace_macro_1arg(content, "hm", lambda x: f"\\boldsymbol{{{x}}}")
+
+    # 6. braket / physics (skip if custom-redefined without \usepackage{physics})
+    if has_physics or "bra" not in custom_macros:
+        content = _replace_macro_1arg(content, "bra", lambda x: f"\\langle {x} |", allow_star=True)
+    if has_physics or "ket" not in custom_macros:
+        content = _replace_macro_1arg(content, "ket", lambda x: f"| {x} \\rangle", allow_star=True)
+    if has_physics or "ketbra" not in custom_macros:
+        content = _replace_macro_2arg(content, "ketbra", lambda a, b: f"| {a} \\rangle\\langle {b} |")
+    if has_physics or "dyad" not in custom_macros:
+        content = _replace_macro_2arg(content, "dyad", lambda a, b: f"| {a} \\rangle\\langle {b} |")
+    # 2-arg \braket{a}{b} before 1-arg \braket{a}
+    if has_physics or "braket" not in custom_macros:
+        content = _replace_macro_2arg(content, "braket", lambda a, b: f"\\langle {a} | {b} \\rangle", allow_star=True)
+        content = _replace_macro_1arg(content, "braket", lambda a: f"\\langle {a} \\rangle", allow_star=True)
+    if has_physics or "abs" not in custom_macros:
+        if has_physics:
+            content = _replace_macro_1arg(content, "abs", lambda x: f"|{x}|", allow_star=True)
+    if has_physics or "norm" not in custom_macros:
+        if has_physics:
+            content = _replace_macro_1arg(content, "norm", lambda x: f"\\|{x}\\|", allow_star=True)
+    if has_physics:
+        content = _replace_macro_2arg(content, "dv", lambda f, x: f"\\frac{{d {f}}}{{d {x}}}", allow_star=True, skip_optional=True)
+        content = _replace_macro_2arg(content, "pdv", lambda f, x: f"\\frac{{\\partial {f}}}{{\\partial {x}}}", allow_star=True, skip_optional=True)
+
+    # 7. nicefrac / xfrac
+    content = _replace_macro_2arg(content, "nicefrac", lambda a, b: f"{{{a}}}/{{{b}}}")
+    content = _replace_macro_2arg(content, "sfrac", lambda a, b: f"{{{a}}}/{{{b}}}")
+
+    # 8. cancel
+    content = _replace_macro_1arg(content, "cancel", lambda x: x)
+    content = _replace_macro_1arg(content, "bcancel", lambda x: x)
+    content = _replace_macro_1arg(content, "xcancel", lambda x: x)
+    content = _replace_macro_2arg(content, "cancelto", lambda v, x: f"\\overset{{{v}}}{{{x}}}")
+
+    # 9. siunitx
+    content = _replace_macro_2arg(content, "SI", lambda v, u: f"{v}\\,\\mathrm{{{u}}}", skip_optional=True)
+    content = _replace_macro_2arg(content, "qty", lambda v, u: f"{v}\\,\\mathrm{{{u}}}", skip_optional=True)
+    content = _replace_macro_1arg(content, "num", lambda v: v, skip_optional=True)
+
+    # 10. Unwrap subequations & widetext cleanly (preserving optional \label on subequations)
+    def _unwrap_subeq(m: re.Match[str]) -> str:
+        body = m.group(1)
+        sub_lbl_m = re.match(r"\s*\\label\{([^{}]+)\}", body)
+        if sub_lbl_m:
+            sub_lbl = sub_lbl_m.group(1).strip()
+            body = body[sub_lbl_m.end() :]
+            # Attach label to first equation env inside if it lacks a label
+            if "\\begin{equation" in body:
+                def _attach(em: re.Match[str]) -> str:
+                    seg = em.group(0)
+                    if "\\label{" not in seg:
+                        return seg[: -len("\\end{equation}")] + f"\\label{{{sub_lbl}}}\\end{{equation}}"
+                    return seg
+                body = re.sub(r"\\begin\{equation\}.*?\\end\{equation\}", _attach, body, count=1, flags=re.DOTALL)
+        return body
+
+    content = re.sub(r"\\begin\{subequations\}(.*?)\\end\{subequations\}", _unwrap_subeq, content, flags=re.DOTALL)
+    content = re.sub(r"\\(?:begin|end)\{widetext\}", "", content)
+    content = re.sub(r"\\(?:begin|end)\{ruledtabular\}", "", content)
+
+    # 11. IEEE author block helpers
+    content = _replace_macro_1arg(content, "IEEEauthorblockN", lambda x: f"{x} \\\\ ")
+    content = _replace_macro_1arg(content, "IEEEauthorblockA", lambda x: f"{x} \\\\ ")
+    return content
+
+
+def _normalize_algorithms_and_keywords(content: str) -> str:
+    """Convert keywords/IEEEkeywords cleanly and preserve algorithm captions/labels via sentinels."""
+    # Keywords / IEEEkeywords
+    content = re.sub(
+        r"\\begin\{(?:IEEEkeywords|keywords)\}(.*?)\\end\{(?:IEEEkeywords|keywords)\}",
+        lambda m: f"\n\n\\par\\noindent\\textbf{{Keywords:}} {m.group(1).strip()}\\par\\medskip\n\n",
+        content,
+        flags=re.DOTALL,
+    )
+
+    # Strip \thanks{...} out of \author{...} when there are multiple IEEE-style \thanks notes
+    # so they don't pile up on the last author (`Faulwasser^{1 12345}`) or double-number (`^{21}`).
+    # Render them cleanly right after \maketitle inside a compact notes block.
+    m_author = re.search(r"\\author\s*\{", content)
+    if m_author and "\\thanks{" in content[m_author.start() : m_author.start() + 3000]:
+        open_a = m_author.end() - 1
+        close_a = _find_matching_brace(content, open_a)
+        if close_a != -1:
+            author_inner = content[open_a + 1 : close_a]
+            thanks_list: list[str] = []
+
+            def _collect_thanks(body: str) -> str:
+                cleaned = body.strip()
+                if cleaned:
+                    thanks_list.append(cleaned)
+                return ""
+
+            new_author_inner = _replace_macro_1arg(author_inner, "thanks", _collect_thanks)
+            # Only hoist when there are >= 2 \thanks notes (classic IEEE conference format)
+            # or a single note in \author (keeps LoRA's `Edward Hu` clean too!).
+            if thanks_list:
+                # If a single \thanks note lacks a marker and \author has `$^*$` / `^*`, prefix `*`
+                if len(thanks_list) == 1 and re.search(r"\^\{?\*\}?", author_inner):
+                    if not re.match(r"^(?:\$\^|\^|\\textsuperscript)", thanks_list[0]):
+                        thanks_list[0] = "$^*$ " + thanks_list[0]
+                # Normalize \qquad spacing inside \author into clean commas/spaces
+                new_author_inner = re.sub(r"\\qquad\b", ", ", new_author_inner)
+                new_author_inner = re.sub(r"\s+,", ",", new_author_inner)
+                new_author_inner = re.sub(r",\s*\\\\", r" \\\\", new_author_inner)
+                new_author_inner = re.sub(r"(\s*,\s*){2,}", ", ", new_author_inner)
+                content = content[: open_a + 1] + new_author_inner.strip() + content[close_a:]
+                notes_tex = "\n\nKOBOAUTHORNOTESSTART\n" + "\n\n".join(thanks_list) + "\nKOBOAUTHORNOTESEND\n\n"
+                if "\\maketitle" in content:
+                    content = content.replace("\\maketitle", "\\maketitle" + notes_tex, 1)
+
+    # Algorithm environments: Pandoc drops \caption and \label inside \begin{algorithm}
+    def _rewrite_alg(m: re.Match[str]) -> str:
+        raw_body = m.group(1)
+        caption = ""
+        label = ""
+
+        # Extract \caption{...} using balanced brace scan
+        cap_m = re.search(r"\\caption\s*(?:\[[^\]]*\])?\s*\{", raw_body)
+        if cap_m:
+            open_brace = cap_m.end() - 1
+            close_brace = _find_matching_brace(raw_body, open_brace)
+            if close_brace != -1:
+                caption = raw_body[open_brace + 1 : close_brace].strip()
+                raw_body = raw_body[: cap_m.start()] + raw_body[close_brace + 1 :]
+
+        # Extract first \label{...} inside algorithm block
+        lbl_m = re.search(r"\\label\{([^{}]+)\}", raw_body)
+        if lbl_m:
+            label = lbl_m.group(1).strip()
+            raw_body = raw_body[: lbl_m.start()] + raw_body[lbl_m.end() :]
+
+        # Ensure every \State and \Statex inside algorithmic starts on its own paragraph
+        # and number \State lines cleanly when \begin{algorithmic}[1] is used.
+        use_nums = bool(re.search(r"\\begin\{algorithmic\}\s*\[\s*1\s*\]", raw_body))
+        raw_body = re.sub(r"\\begin\{algorithmic\}(?:\s*\[[^\]]*\])?", "", raw_body)
+        raw_body = re.sub(r"\\end\{algorithmic\}", "", raw_body)
+        step_counter = 0
+
+        def _fmt_state(sm: re.Match[str]) -> str:
+            nonlocal step_counter
+            if sm.group(1) == "x":
+                return "\n\n\\noindent "
+            step_counter += 1
+            if use_nums:
+                return f"\n\n\\noindent\\textbf{{{step_counter}:}}~"
+            return "\n\n\\noindent "
+
+        raw_body = re.sub(r"\\State(x?)\b[ \t]*", _fmt_state, raw_body)
+
+        parts = ["\n\nKOBOALGSTART\n"]
+        if label:
+            parts.append(f"KOBOALGLABEL {label}\n\n")
+        if caption:
+            parts.append(f"KOBOALGCAPTION {caption}\n\n")
+        parts.append(raw_body.strip())
+        parts.append("\n\nKOBOALGEND\n\n")
+        return "".join(parts)
+
+    content = re.sub(
+        r"\\begin\{algorithm\*?\}(?:\[[^\]]*\])?(.*?)\\end\{algorithm\*?\}",
+        _rewrite_alg,
+        content,
+        flags=re.DOTALL,
+    )
+    return content
+
+
+def count_inline_tikz(tex_content: str) -> int:
+    """Count non-commented inline TikZ / PGFPlots / CircuiTikZ environments."""
+    return len(TIKZ_ENV_RE.findall(tex_content))
+
+
+def _hoist_caption_labels(content: str) -> str:
+    """Move any \\label{...} placed inside \\caption{...} right after '}' so Pandoc keeps it attached."""
+    out: list[str] = []
+    pos = 0
+    cap_re = re.compile(r"\\caption(?:\s*\*)?(?:\s*\[[^\]]*\])?\s*\{")
+    while True:
+        m = cap_re.search(content, pos)
+        if not m:
+            out.append(content[pos:])
+            break
+        open_idx = m.end() - 1
+        close_idx = _find_matching_brace(content, open_idx)
+        if close_idx == -1:
+            out.append(content[pos : m.end()])
+            pos = m.end()
+            continue
+        inner = content[open_idx + 1 : close_idx]
+        if "\\label{" in inner:
+            labels = re.findall(r"\\label\{([^{}]+)\}", inner)
+            cleaned_inner = re.sub(r"\\label\{[^{}]+\}\s*", "", inner).strip()
+            hoisted = "".join(f"\\label{{{lbl.strip()}}}" for lbl in labels)
+            out.append(content[pos:open_idx])
+            out.append(f"{{{cleaned_inner}}}{hoisted}")
+            pos = close_idx + 1
+            continue
+        out.append(content[pos : close_idx + 1])
+        pos = close_idx + 1
+    return "".join(out)
+
+
 def _hoist_section_labels(content: str) -> str:
     """Move any \\label{...} placed inside \\section{...}/\\subsection{...}/... right after '}'."""
     out: list[str] = []
@@ -560,7 +1056,7 @@ def _preserve_inline_abstract_order(content: str) -> str:
     abs_body = m_abs.group(1).strip()
     inline_abs = (
         "\n\\par\\medskip\\noindent\\rule{\\linewidth}{0.4pt}\\par\n"
-        f"\\noindent\\textbf{{Abstract}}\\quad {abs_body}\n"
+        f"\\noindent\\textbf{{Abstract}}~{abs_body}\n"
         "\\par\\noindent\\rule{\\linewidth}{0.4pt}\\par\\medskip\n"
     )
     return content[: m_abs.start()] + inline_abs + content[m_abs.end() :]
@@ -775,6 +1271,26 @@ def _load_bib_key_map(bib_files: list[pathlib.Path]) -> dict[str, str]:
     return mapping
 
 
+def _clean_natbib_label(opt_label: str) -> str:
+    """Shorten verbose natbib `\\bibitem[Short(Year)Long]` labels to crisp `Short, Year` (or `Short`)."""
+    s = re.sub(r"\{\\natexlab\{([^{}]+)\}\}", r"\1", opt_label)
+    s = re.sub(r"\\natexlab\{([^{}]+)\}", r"\1", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    s = s.replace("~", " ").replace(r"\&", "&")
+    # Match natbib `Short(Year)Long` format
+    m = re.match(r"^(.*?)\(([^()]*)\)(.*)$", s)
+    if m:
+        short = m.group(1).replace("{", "").replace("}", "").strip().rstrip(",")
+        year = m.group(2).strip()
+        if not year:
+            return short
+        # Handle bibtex nodate entries where year is just a disambiguation letter (`a`, `b`)
+        if re.fullmatch(r"[a-z]", year):
+            return f"{short}, n.d. {year}"
+        return f"{short}, {year}"
+    return s.replace("{", "").replace("}", "").strip()
+
+
 def _format_cite_command(cm: re.Match[str], key_to_label: dict[str, str], key_to_label_ci: dict[str, str]) -> str:
     opt1 = (cm.group(1) or "").strip()
     opt2 = (cm.group(2) or "").strip()
@@ -866,10 +1382,12 @@ def prepare_tex_for_pandoc(
     root_tex: pathlib.Path,
     work_dir: pathlib.Path,
     converted_eps_cache: dict[pathlib.Path, pathlib.Path] | None = None,
+    stats: dict[str, int] | None = None,
 ) -> tuple[pathlib.Path, list[pathlib.Path], list[pathlib.Path]]:
     """Preprocess a root .tex file into a sibling _kobo_prep.tex without mutating originals.
 
     Returns (prep_tex_path, resource_dirs, bib_files).
+    If `stats` dict is provided, populates `dropped_tikz` count from comment-stripped input.
     """
     tex_dir = root_tex.parent.resolve()
     raw_content = root_tex.read_text(encoding="utf-8", errors="ignore")
@@ -879,12 +1397,26 @@ def prepare_tex_for_pandoc(
         allowed_root=work_dir.resolve(),
         seen={root_tex.resolve()},
     )
-    # Hoist \label{...} out of \section{\label{...} Title} so headings parse cleanly
+    # Hoist \label{...} out of \section{\label{...} Title} and \caption{...\label{...}}
     content = _hoist_section_labels(content)
 
     # Strip full-line/inline TeX comments early (preserving escaped '\%') so commented-out
     # equations/bibliographies are never rewritten or wrapped by downstream regexes.
     content = _strip_tex_comments_multiline(content)
+    content = _hoist_caption_labels(content)
+
+    if stats is not None:
+        stats["dropped_tikz"] = count_inline_tikz(content)
+
+    # Normalize package macros (accentset, mathtools, bbm, bm, braket/physics, subequations, etc.)
+    # across BOTH preamble definitions and body text.
+    content = _normalize_texmath_packages(content)
+
+    # Normalize \eqref / \cref / \Cref / \autoref so Pandoc emits clean native references.
+    content = _normalize_latex_crossrefs(content)
+
+    # Preserve algorithm captions/labels & keywords blocks cleanly
+    content = _normalize_algorithms_and_keywords(content)
 
     # Upgrade standalone \noindent {\bf Acknowledgements} lines & strip dummy `$ \ $` spacers
     content = _upgrade_acknowledgements_and_spacers(content)
@@ -935,6 +1467,28 @@ def prepare_tex_for_pandoc(
         if new_opts is not None:
             return f"{cmd}[{new_opts}]{{{new_ref}}}"
         return f"{cmd}{{{new_ref}}}"
+
+    # Unwrap \iftoggle{flag}{a}{b} inside \includegraphics paths (prefer whichever file exists)
+    def _resolve_iftoggle_in_graphics(m: re.Match[str]) -> str:
+        raw_arg = m.group(1)
+        if "\\iftoggle{" not in raw_arg:
+            return m.group(0)
+        def _pick(flag: str, br_a: str, br_b: str) -> str:
+            cand_a = _resolve_image_file(br_a.strip(), search_dirs)
+            cand_b = _resolve_image_file(br_b.strip(), search_dirs)
+            if cand_a is not None:
+                return br_a.strip()
+            if cand_b is not None:
+                return br_b.strip()
+            return br_b.strip() or br_a.strip()
+        resolved_arg = _replace_macro_3arg(raw_arg, "iftoggle", _pick)
+        return m.group(0).replace(raw_arg, resolved_arg, 1)
+
+    content = re.sub(
+        r"\\includegraphics(?:\s*\*)?(?:\[[^\]]*\])?\{((?:[^{}]|\{[^{}]*\})+)\}",
+        _resolve_iftoggle_in_graphics,
+        content,
+    )
 
     content = INCLUDE_GRAPHICS_RE.sub(replace_graphics, content)
 
@@ -1024,7 +1578,7 @@ def prepare_tex_for_pandoc(
                 for idx, m in enumerate(parts, start=1):
                     opt_label = (m.group(1) or "").strip()
                     key = m.group(2).strip()
-                    label = opt_label if opt_label else str(idx)
+                    label = _clean_natbib_label(opt_label) if opt_label else str(idx)
                     key_to_label[key] = label
                     key_to_label_ci.setdefault(key.lower(), label)
                     start = m.end()
@@ -1074,6 +1628,23 @@ def prepare_tex_for_pandoc(
             seg = LEGACY_CAL_RE.sub(r"{\\mathcal{\1}}", seg)
         if seg.startswith("\\begin{equation") and "\\label{" in seg:
             seg = re.sub(r"\\nonumber\b", "", seg)
+        # Collapse stacked negative math kerns (`\!\!\!\!\!` -> `\,`) and drop `\!` before `\mod`/`\bmod`
+        # so glyphs never collide on top of each other (e.g. LyX/RevTeX `\delta_{1,k\!\!\!\!\!\mod\!2}`).
+        seg = re.sub(r"(?:\\!\s*)+\\(mod|bmod|pmod)\b", r" \\\1", seg)
+        seg = re.sub(r"(?:\\!\s*){2,}", r" ", seg)
+        # Strip \rule[...]{w}{h} vertical strut spacers inside math environments
+        seg = re.sub(r"\\rule\s*(?:\[[^\]]*\])?\s*\{[^{}]*\}\s*\{[^{}]*\}", "", seg)
+        # Unwrap LyX-style \text{\ensuremath{X}} / \ensuremath{X} inside math
+        seg = _replace_macro_1arg(seg, "text", lambda inner: inner if "\\ensuremath{" in inner else f"\\text{{{inner}}}")
+        seg = _replace_macro_1arg(seg, "ensuremath", lambda inner: inner)
+        # Upgrade brace-less accents before font commands (`\hat\mathbf{x}` -> `\hat{\mathbf{x}}`)
+        seg = re.sub(
+            r"(\\(?:hat|bar|tilde|dot|ddot|vec|check|acute|grave|breve))\s*(\\(?:mathbf|boldsymbol|mathrm|mathit|mathcal)\{[^{}]*\})",
+            r"\1{\2}",
+            seg,
+        )
+        # Prevent Pandoc texmath failure on `\ref{...}` inside `\text{...}` in equations
+        seg = re.sub(r"\\ref\{([^{}]+)\}", r"[\1]", seg) if "\\text{" in seg else seg
         # Upgrade common bare operators to upright \operatorname{...}
         seg = re.sub(r"(?<![\\A-Za-z])(sign|diag)\s*\(", r"\\operatorname{\1}(", seg)
         seg = re.sub(r"\\sum_\{all\s+", r"\\sum_{\\mathrm{all}\\ ", seg)
@@ -1183,8 +1754,15 @@ def _rewrite_nested_subfigures(body_part: str) -> str:
                         sp -= 1
                 k += 1
             inner_fig = outer_block[sub_start:k]
-            if 'kind: "kobo-subfig"' not in inner_fig and "kind:" not in inner_fig[-40:]:
-                inner_fig = inner_fig[:-1].rstrip() + ',\n    kind: "kobo-subfig",\n  )'
+            if 'kind: "kobo-subfig"' not in inner_fig:
+                if re.search(r"\bkind\s*:\s*image\b", inner_fig):
+                    inner_fig = re.sub(r"\bkind\s*:\s*image\b", 'kind: "kobo-subfig"', inner_fig, count=1)
+                elif not re.search(r"\bkind\s*:", inner_fig):
+                    before_close = inner_fig[:-1].rstrip()
+                    if before_close.endswith(","):
+                        inner_fig = f'{before_close}\n    kind: "kobo-subfig",\n  )'
+                    else:
+                        inner_fig = f'{before_close},\n    kind: "kobo-subfig",\n  )'
             rebuilt += inner_fig
             j = k
 
@@ -1325,15 +1903,25 @@ def _postprocess_header_metadata(header_part: str) -> str:
             m_tail = re.match(r',\s*affiliation:\s*"",\s*email:\s*""\s*\)', tail)
             if m_tail:
                 raw_name = header_part[open_idx + 1 : close_idx]
-                # Join soft line wraps first, then split on explicit Typst line break ` \ `
+                # Never split IEEE multi-line author blocks that carry #footnote[...] (e.g. \thanks{e-mail: ...})
+                if "#footnote[" in raw_name:
+                    return header_part
+                # Join soft line wraps first, normalize spaces before commas, then split on explicit Typst ` \ `
                 joined = re.sub(r"\s*\n\s*", " ", raw_name)
+                joined = re.sub(r"\s+,", ",", joined)
                 raw_lines = [ln.strip() for ln in re.split(r"\s+\\\s+", joined) if ln.strip()]
                 if len(raw_lines) >= 2:
                     name_line = raw_lines[0]
                     affil_lines: list[str] = []
                     email_lines: list[str] = []
-                    for ln in raw_lines[1:]:
-                        if "@" in ln:
+                    rest_lines = raw_lines[1:]
+                    for ridx, ln in enumerate(rest_lines):
+                        is_continued_email = (
+                            ridx + 1 < len(rest_lines)
+                            and ("@" in rest_lines[ridx + 1])
+                            and (ln.lstrip().startswith("`{") or ln.lstrip().startswith("{") or ln.rstrip("`").endswith(","))
+                        )
+                        if "@" in ln or is_continued_email:
                             email_lines.append(ln)
                         else:
                             affil_lines.append(ln)
@@ -1343,6 +1931,173 @@ def _postprocess_header_metadata(header_part: str) -> str:
                     end_pos = close_idx + 1 + m_tail.end()
                     header_part = header_part[:idx] + replacement + header_part[end_pos:]
     return header_part
+
+
+def _rewrite_algorithm_blocks(body_part: str) -> str:
+    """Convert KOBOALGSTART ... KOBOALGEND sentinel regions into numbered kobo-alg Typst figures."""
+    out: list[str] = []
+    pos = 0
+    start_tok = "KOBOALGSTART"
+    end_tok = "KOBOALGEND"
+    while True:
+        s = body_part.find(start_tok, pos)
+        if s == -1:
+            out.append(body_part[pos:])
+            break
+        e = body_part.find(end_tok, s + len(start_tok))
+        if e == -1:
+            out.append(body_part[pos:])
+            break
+        inner = body_part[s + len(start_tok) : e].strip()
+        label = ""
+        caption = ""
+
+        # Extract KOBOALGLABEL <lbl>
+        m_lbl = re.match(r"KOBOALGLABEL\s+([A-Za-z0-9_:\-\.]+)\s*", inner)
+        if m_lbl:
+            label = m_lbl.group(1).strip()
+            inner = inner[m_lbl.end() :].lstrip()
+
+        # Extract KOBOALGCAPTION <caption paragraph>
+        if inner.startswith("KOBOALGCAPTION"):
+            rest = inner[len("KOBOALGCAPTION") :].lstrip()
+            parts = re.split(r"\n\s*\n", rest, maxsplit=1)
+            caption = parts[0].strip()
+            inner = parts[1].strip() if len(parts) > 1 else ""
+
+        # Strip leftover KOBOALG tokens just in case
+        inner = inner.replace(start_tok, "").replace(end_tok, "").strip()
+        # Clean stray leading \n#block[ wrapping from Pandoc
+        cap_clause = f"\n  caption: [{caption}]," if caption else ""
+        lbl_suffix = f" <{label}>" if label else ""
+        fig = (
+            "#figure(\n"
+            '  block(width: 100%, inset: (y: 0.4em), stroke: (bottom: 0.5pt + rgb("#000000")), align(left)[\n'
+            f"{inner}\n"
+            "  ]),\n"
+            '  kind: "kobo-alg",\n'
+            "  supplement: [Algorithm],"
+            f"{cap_clause}\n"
+            f"){lbl_suffix}"
+        )
+        out.append(body_part[pos:s])
+        out.append(fig)
+        pos = e + len(end_tok)
+    return "".join(out)
+
+
+def _dedup_typst_labels(body_part: str) -> tuple[str, set[str]]:
+    """Syntax-aware Typst label deduplicator.
+
+    Skips raw spans/blocks and function-call label arguments like `#link(<eq:foo>)`,
+    `#ref(<eq:foo>)`, or any `(<label>)` argument, so ONLY trailing label definitions
+    are deduplicated and recorded. Immune to unbalanced parens/quotes in prose or math.
+    """
+    label_re = re.compile(r"<([A-Za-z0-9_:\-\.]+)>")
+    seen: set[str] = set()
+    out: list[str] = []
+    i = 0
+    n = len(body_part)
+
+    while i < n:
+        ch = body_part[i]
+
+        # Skip fenced raw blocks ```...```
+        if body_part.startswith("```", i):
+            end = body_part.find("```", i + 3)
+            if end == -1:
+                out.append(body_part[i:])
+                break
+            out.append(body_part[i : end + 3])
+            i = end + 3
+            continue
+
+        # Skip inline raw `...`
+        if ch == "`":
+            end = body_part.find("`", i + 1)
+            if end == -1:
+                out.append(body_part[i:])
+                break
+            out.append(body_part[i : end + 1])
+            i = end + 1
+            continue
+
+        if ch == "\\" and i + 1 < n:
+            out.append(body_part[i : i + 2])
+            i += 2
+            continue
+
+        if ch == "<":
+            m = label_re.match(body_part, i)
+            if m:
+                prev_ch = body_part[i - 1] if i > 0 else ""
+                # Check if inside a function-call label arg like `#link(<lbl>)`, `ref(<lbl>, ...)`, or `(<lbl>)`
+                j_prev = i - 1
+                while j_prev >= 0 and body_part[j_prev] in " \t":
+                    j_prev -= 1
+                prev_nw = body_part[j_prev] if j_prev >= 0 else ""
+                j_next = m.end()
+                while j_next < n and body_part[j_next] in " \t":
+                    j_next += 1
+                next_nw = body_part[j_next] if j_next < n else ""
+                is_arg_label = (prev_nw == "(" and next_nw in (")", ",")) or (
+                    prev_nw == "," and re.search(r"#(?:link|ref|cite|query)\(", body_part[max(0, j_prev - 40) : j_prev])
+                )
+                is_word_attached = prev_ch.isalnum() or prev_ch == "_"
+                if is_arg_label or is_word_attached:
+                    out.append(m.group(0))
+                    i = m.end()
+                    continue
+                lbl = m.group(1)
+                if lbl in seen:
+                    i = m.end()
+                    continue
+                seen.add(lbl)
+                out.append(m.group(0))
+                i = m.end()
+                continue
+
+        out.append(ch)
+        i += 1
+
+    return "".join(out), seen
+
+
+def _rewrite_surviving_links(
+    body_part: str,
+    block_label_map: dict[str, str],
+    referenceable_labels: set[str],
+) -> str:
+    """Safely rewrite or guard any surviving `#link(<lbl>)[...]` calls."""
+    pat = re.compile(r"#link\(\s*<([A-Za-z0-9_:\-\.]+)>\s*\)\[")
+    out: list[str] = []
+    pos = 0
+    while True:
+        m = pat.search(body_part, pos)
+        if not m:
+            out.append(body_part[pos:])
+            break
+        open_b = m.end() - 1
+        close_b = _find_matching_bracket(body_part, open_b)
+        if close_b == -1:
+            out.append(body_part[pos : m.end()])
+            pos = m.end()
+            continue
+        lbl = m.group(1)
+        inner = body_part[open_b + 1 : close_b]
+        unesc_inner = inner.replace(r"\[", "[").replace(r"\]", "]").replace(r"\_", "_").strip()
+        out.append(body_part[pos : m.start()])
+        if lbl in block_label_map:
+            out.append(block_label_map[lbl])
+        elif lbl in referenceable_labels:
+            if unesc_inner in (f"[{lbl}]", lbl):
+                out.append(f"@{lbl}")
+            else:
+                out.append(m.group(0) + inner + "]")
+        else:
+            out.append(f"[{lbl}]" if unesc_inner in (f"[{lbl}]", lbl) else inner)
+        pos = close_b + 1
+    return "".join(out)
 
 
 def _postprocess_typst_refs(typ_text: str) -> str:
@@ -1370,6 +2125,24 @@ def _postprocess_typst_refs(typ_text: str) -> str:
     # Clean any stray un-matched sentinel tokens
     body_part = body_part.replace("KOBOUNNUMSTART", "").replace("KOBOUNNUMEND", "")
 
+    # 1b1. Convert KOBOAUTHORNOTESSTART ... KOBOAUTHORNOTESEND into compact unnumbered notes block
+    body_part = re.sub(
+        r"KOBOAUTHORNOTESSTART\s*([\s\S]*?)\s*KOBOAUTHORNOTESEND",
+        lambda m: (
+            '#block(width: 100%, below: 0.6em, inset: (top: 0.3em, bottom: 0.3em), '
+            'stroke: (top: 0.4pt + rgb("#000000")))[\n'
+            '#set text(size: 7.0pt)\n'
+            '#set par(leading: 0.42em, spacing: 0.25em)\n'
+            f'{m.group(1).strip()}\n'
+            ']\n'
+        ),
+        body_part,
+    )
+    body_part = body_part.replace("KOBOAUTHORNOTESSTART", "").replace("KOBOAUTHORNOTESEND", "")
+
+    # 1b2. Convert KOBOALGSTART ... KOBOALGEND regions into numbered kobo-alg figures
+    body_part = _rewrite_algorithm_blocks(body_part)
+
     # 1c. Collapse bloated runs of >=3 `med` tokens inside display equations to `quad`
     def _collapse_med(m: re.Match[str]) -> str:
         return re.sub(r"(?:\bmed\s+){3,}", "quad ", m.group(0))
@@ -1380,13 +2153,18 @@ def _postprocess_typst_refs(typ_text: str) -> str:
     body_part = _rewrite_nested_subfigures(body_part)
     body_part = _rewrite_example_blocks(body_part)
 
-    # 1e. Format References section with hanging indent and strip Pandoc `\YYYY` escapes
+    # 1e. Format References section with hanging indent, disable noisy DOI underlines, and strip `\YYYY` escapes
     ref_hdr = re.search(r"#heading\(level:\s*1,\s*numbering:\s*none\)\[References\]", body_part)
     if ref_hdr:
         before_ref = body_part[: ref_hdr.end()]
         after_ref = body_part[ref_hdr.end() :]
         after_ref = re.sub(r"\\(\d{4})\b", r"\1", after_ref)
-        body_part = before_ref + "\n#set par(hanging-indent: 1.6em)\n" + after_ref
+        body_part = (
+            before_ref
+            + '\n#set par(hanging-indent: 1.6em)\n'
+            + '#show link: it => text(fill: rgb("#000000"), it.body)\n'
+            + after_ref
+        )
 
     # 2. Identify non-referenceable #block[...]<lbl> labels (theorems, definitions, lemmas, examples, etc.)
     # Step pos by `idx + len("#block[")` so nested #block[...] containers are also inspected.
@@ -1428,23 +2206,17 @@ def _postprocess_typst_refs(typ_text: str) -> str:
             block_label_map[lbl] = m_num.group(1) if m_num else lbl
         pos = idx + len("#block[")
 
-    # 3. Deduplicate repeated <label> definitions in the body (LaTeX warns, Typst hard-errors).
-    seen_labels: set[str] = set()
+    # 3. Syntax-aware deduplication of repeated <label> definitions in the body
+    #    (never touches <label> inside #link(<...>), strings, or raw spans/blocks).
+    body_part, all_defined_labels = _dedup_typst_labels(body_part)
 
-    def dedup_label(match: re.Match[str]) -> str:
-        lbl = match.group(1)
-        if lbl in seen_labels:
-            return ""
-        seen_labels.add(lbl)
-        return match.group(0)
-
-    body_part = re.sub(r"<([A-Za-z0-9_:\-\.]+)>", dedup_label, body_part)
-
-    # 4. Collect all defined <label> names in the document (excluding non-referenceable block labels)
-    all_defined_labels = set(re.findall(r"<([A-Za-z0-9_:\-\.]+)>", body_part))
+    # 4. Compute referenceable labels (excluding non-referenceable block labels)
     referenceable_labels = all_defined_labels - set(block_label_map.keys())
 
-    # 5. Replace block references and any dangling @label references (not preceded by word char, avoiding emails)
+    # 5. Rewrite/guard surviving #link(<lbl>)[...] calls
+    body_part = _rewrite_surviving_links(body_part, block_label_map, referenceable_labels)
+
+    # 6. Replace block references and any dangling @label references (not preceded by word char, avoiding emails)
     # Note: with `supplement: none`, Typst renders `@eq:foo` as bare `1`, so keeping LaTeX's `(@eq:foo)`
     # produces clean `(1)` citations.
     def replace_ref(match: re.Match[str]) -> str:
@@ -1458,9 +2230,136 @@ def _postprocess_typst_refs(typ_text: str) -> str:
         return f"{prefix}[{lbl}]"
 
     body_part = re.sub(r"(^|[^\w\\])@([A-Za-z0-9_:\-]+)", replace_ref, body_part)
+    # Collapse any accidental double-parenthesized equation refs `((@eq:foo))` -> `(@eq:foo)`
+    body_part = re.sub(r"\(\((@[A-Za-z0-9_:\-]+)\)\)", r"(\1)", body_part)
     # Keep short multi-equation refs like `(@eq:HJ, @eq:relHJ)` on one line
     body_part = re.sub(r"\((@[A-Za-z0-9_:\-]+),\s+(@[A-Za-z0-9_:\-]+)\)", r"(\1,~\2)", body_part)
     return header_part + body_part
+
+
+def _sanitize_typst_for_retry(typ_text: str, stderr_text: str) -> str | None:
+    """Apply targeted fixes for recoverable Typst errors; return modified source or None."""
+    updated = typ_text
+    changed = False
+
+    # 1. Missing label errors: `label `<foo>` does not exist in the document`
+    for lbl in set(re.findall(r"label `<([^>]+)>` does not exist", stderr_text)):
+        new_text = re.sub(rf"(^|[^\w\\])@{re.escape(lbl)}(?![A-Za-z0-9_:\-])", rf"\1[{lbl}]", updated)
+        new_text = re.sub(rf"#link\(\s*<{re.escape(lbl)}>\s*\)\[([^\]]*)\]", r"\1", new_text)
+        if new_text != updated:
+            updated = new_text
+            changed = True
+
+    # 2. Duplicate label errors: `label `<foo>` occurs multiple times`
+    for lbl in set(re.findall(r"label `<([^>]+)>` occurs multiple times", stderr_text)):
+        pat = re.compile(rf"<{re.escape(lbl)}>")
+        seen_one = False
+
+        def _keep_first(m: re.Match[str]) -> str:
+            nonlocal seen_one
+            if not seen_one:
+                seen_one = True
+                return m.group(0)
+            return ""
+
+        new_text = pat.sub(_keep_first, updated)
+        if new_text != updated:
+            updated = new_text
+            changed = True
+
+    # 3. Malformed empty `#link()[...]`
+    if "#link()[" in updated:
+        new_text = re.sub(r"#link\(\)\[([^\]]*)\]", r"\1", updated)
+        if new_text != updated:
+            updated = new_text
+            changed = True
+
+    # 4. Missing bibliography or malformed `#cite(label("key"))[...]` emitted by Pandoc
+    if "the document does not contain a bibliography" in stderr_text or "unexpected argument" in stderr_text:
+        new_text = re.sub(r"#cite\(\s*<([A-Za-z0-9_:\-\.]+)>[^)]*\)(?:\[[^\]]*\])?", r"[\1]", updated)
+        new_text = re.sub(r'#cite\(\s*label\("([^"]+)"\)[^)]*\)(?:\[[^\]]*\])?', r"[\1]", new_text)
+        if new_text != updated:
+            updated = new_text
+            changed = True
+
+    # 5. `cannot reference text` on a specific @lbl line (e.g. table/section dropped inside block)
+    if "cannot reference text" in stderr_text or "cannot reference" in stderr_text:
+        lines = updated.splitlines(keepends=True)
+        line_changed = False
+        for m_loc in re.finditer(r":(\d+):(\d+)\s*\n", stderr_text):
+            ln_no = int(m_loc.group(1))
+            if 1 <= ln_no <= len(lines):
+                orig_ln = lines[ln_no - 1]
+                # Replace any @lbl on the reported offending line
+                col = int(m_loc.group(2)) - 1
+                m_ref = re.search(r"@([A-Za-z0-9_:\-]+)", orig_ln[max(0, col - 2) :])
+                if m_ref:
+                    target_lbl = m_ref.group(1)
+                    updated_all = re.sub(rf"(^|[^\w\\])@{re.escape(target_lbl)}(?![A-Za-z0-9_:\-])", rf"\1[{target_lbl}]", "".join(lines))
+                    if updated_all != "".join(lines):
+                        lines = updated_all.splitlines(keepends=True)
+                        line_changed = True
+        if line_changed:
+            updated = "".join(lines)
+            changed = True
+
+    return updated if changed else None
+
+
+def evaluate_latex_conversion_quality(
+    dropped_tikz: int,
+    final_typ: str,
+    pandoc_stderr: str,
+    output_pdf: pathlib.Path,
+) -> ConversionQualityReport:
+    """Compute a deterministic 0-10 conversion health score for Option C quality gating."""
+    math_warnings = len(PANDOC_MATH_WARN_RE.findall(pandoc_stderr or ""))
+
+    # Prefer extracted PDF text when pdftotext is installed; fall back to final Typst source
+    audit_text = ""
+    if output_pdf.is_file() and shutil.which("pdftotext"):
+        try:
+            proc = subprocess.run(["pdftotext", str(output_pdf), "-"], capture_output=True, text=True, timeout=30)
+            if proc.returncode == 0:
+                audit_text = proc.stdout
+        except (OSError, subprocess.SubprocessError):
+            audit_text = ""
+    if not audit_text:
+        audit_text = final_typ
+
+    raw_tex_leaks = len(re.findall(r"\$\$\\begin\{|\\begin\{(?:equation|align|eqnarray|gather)\*?\}", audit_text))
+    unresolved_refs = len(
+        re.findall(r"\[(?:eq|eqn|sec|subsec|fig|tab|tbl|alg|thm|lem|prop|def):[A-Za-z0-9_:\-\\]+\]", audit_text, re.IGNORECASE)
+    )
+    broken_cites = len(re.findall(r"\\cite\{|\[@[A-Za-z0-9_:\-]+", audit_text))
+
+    order_ok = True
+    abs_pos = audit_text.find("Abstract")
+    # Match a genuine Section 1 heading on a single line (horizontal whitespace only, not across \n/\x0c)
+    sec1_m = re.search(r"^[ \t]*(?:1|I)\.?[ \t]+[A-Z][A-Za-z]+", audit_text, re.MULTILINE)
+    if abs_pos != -1 and sec1_m is not None and abs_pos > sec1_m.start():
+        order_ok = False
+
+    score = 10.0
+    if dropped_tikz > 0:
+        score -= min(5.0, 2.5 + max(0, dropped_tikz - 1) * 1.0)
+    score -= min(4.0, math_warnings * 0.6)
+    score -= min(4.0, raw_tex_leaks * 0.8)
+    score -= min(2.5, unresolved_refs * 0.4)
+    score -= min(2.0, broken_cites * 0.5)
+    if not order_ok:
+        score -= 1.5
+    score = max(0.0, round(score, 2))
+
+    return ConversionQualityReport(
+        score=score,
+        dropped_tikz=dropped_tikz,
+        math_warnings=math_warnings,
+        raw_tex_leaks=raw_tex_leaks,
+        unresolved_refs=unresolved_refs,
+        broken_cites=broken_cites,
+        order_ok=order_ok,
+    )
 
 
 def compile_tex_with_pandoc(
@@ -1470,8 +2369,10 @@ def compile_tex_with_pandoc(
     resource_dirs: list[pathlib.Path],
     bib_files: list[pathlib.Path],
     save_md: bool = False,
+    dropped_tikz: int = 0,
+    quality_out: list[ConversionQualityReport] | None = None,
 ) -> pathlib.Path | None:
-    """Compile a preprocessed LaTeX file via Pandoc -> Typst source -> Typst PDF (and optional Markdown)."""
+    """Compile a preprocessed LaTeX file via Pandoc + Lua filter -> Typst source -> Typst PDF."""
     output_pdf.parent.mkdir(parents=True, exist_ok=True)
     resource_arg = os.pathsep.join(str(d) for d in resource_dirs)
     tmp_typ = prep_tex.parent / "_kobo_compile.typ"
@@ -1489,34 +2390,52 @@ def compile_tex_with_pandoc(
         "-o",
         str(tmp_typ),
     ]
+    if LUA_FILTER_PATH.is_file():
+        pandoc_cmd.append(f"--lua-filter={LUA_FILTER_PATH}")
     if bib_files:
         for bib in bib_files:
             pandoc_cmd.append(f"--bibliography={bib}")
         pandoc_cmd.extend(["--citeproc", "-M", "reference-section-title=References"])
 
+    pandoc_stderr = ""
+    final_typ_text = ""
     try:
-        res = subprocess.run(pandoc_cmd, cwd=str(prep_tex.parent), capture_output=True, text=True)
+        # If a local .sty file redefines \maketitle (e.g. iclr2022_conference.sty emitting
+        # "maketitle thanks aketitle") or triggers a Pandoc macro-expansion loop (e.g. PRIMEarxiv.sty),
+        # run Pandoc from a clean empty temp cwd so sibling .sty files are not auto-loaded.
+        has_sty_maketitle = any(
+            "\\def\\maketitle" in p.read_text(encoding="utf-8", errors="ignore")
+            for p in prep_tex.parent.glob("*.sty")
+        )
+        if has_sty_maketitle:
+            with tempfile.TemporaryDirectory(prefix="kobo-pandoc-nosty-") as clean_cwd:
+                res = subprocess.run(pandoc_cmd, cwd=clean_cwd, capture_output=True, text=True)
+                pandoc_stderr = res.stderr or ""
+        else:
+            res = subprocess.run(pandoc_cmd, cwd=str(prep_tex.parent), capture_output=True, text=True)
+            pandoc_stderr = res.stderr or ""
+            if res.returncode != 0 and "Loop encountered in expanding macro" in _format_subprocess_error(res):
+                with tempfile.TemporaryDirectory(prefix="kobo-pandoc-nosty-") as clean_cwd:
+                    res = subprocess.run(pandoc_cmd, cwd=clean_cwd, capture_output=True, text=True)
+                    pandoc_stderr = res.stderr or ""
         if res.returncode != 0:
             raise ConversionError(f"Failed converting LaTeX '{prep_tex.name}':\n{_format_subprocess_error(res)}")
 
         # Clean up Pandoc LaTeX->Typst edge cases:
-        # 1. Stray zero-width space on Typst headings (e.g. `= \u200b<col> Title`)
-        # 2. Literal non-breaking tilde before @ref labels
-        # 3. Duplicate 'Table @tab:x' / 'Figure @fig:x' since Typst @ref renders the supplement
-        # 4. Trailing Typst line-break backslash (preceded by whitespace) right before ']'
-        # 5. Enable equation numbering for LaTeX papers so @eq:... references work
-        # 6. Resolve non-referenceable #block[...]<lbl> refs (Theorem/Lemma/Definition/etc.)
-        #    and guard any dangling @lbl so Typst never fails on dropped labels
         typ_text = tmp_typ.read_text(encoding="utf-8", errors="ignore")
         typ_text = re.sub(r"^(=+)\s+\u200b+", r"\1 ", typ_text, flags=re.MULTILINE)
         typ_text = re.sub(r"~(@[A-Za-z0-9_:\-]+)", r" \1", typ_text)
         typ_text = re.sub(
-            r"\b(Table|Tables|Figure|Figures|Fig\.|Figs\.|Section|Sections|Subsection|Subsections|Subsubsection|subsection|section)\s+(@[A-Za-z0-9_:\-]+)",
+            r"\b(Table|Tables|Figure|Figures|Fig\.|Figs\.|Section|Sections|Subsection|Subsections|Subsubsection|subsection|section|Algorithm|Algorithms|Alg\.|Algs\.)\s+(@[A-Za-z0-9_:\-]+)",
             r"\2",
             typ_text,
         )
+        # Avoid `Appendix Section 7.` when Pandoc renders `@sec:...` with `Section` supplement
+        typ_text = re.sub(r"\bAppendix\s+(@(?:sec|subsec|app)[A-Za-z0-9_:\-]*)", r"Appendix (\1)", typ_text)
+        typ_text = re.sub(r"Appendix\s+\((@[A-Za-z0-9_:\-]+)\)", r"\1", typ_text)
         typ_text = re.sub(r"(\s)\\(\])", r"\1\2", typ_text)
         typ_text = _postprocess_typst_refs(typ_text)
+        final_typ_text = typ_text
         tmp_typ.write_text(typ_text, encoding="utf-8")
 
         typst_cmd = [
@@ -1532,6 +2451,17 @@ def compile_tex_with_pandoc(
         if any(not _is_within_directory(prep_tex.parent, d) for d in resource_dirs):
             typst_cmd[3] = "/"
         typ_res = subprocess.run(typst_cmd, cwd=str(prep_tex.parent), capture_output=True, text=True)
+        # Allow up to 3 targeted sanitize-and-retry passes for recoverable Typst errors
+        # (e.g., multiple distinct `cannot reference text` lines or `#cite` without `.bib`).
+        for _ in range(3):
+            if typ_res.returncode == 0:
+                break
+            retried = _sanitize_typst_for_retry(final_typ_text, _format_subprocess_error(typ_res))
+            if retried is None:
+                break
+            final_typ_text = retried
+            tmp_typ.write_text(retried, encoding="utf-8")
+            typ_res = subprocess.run(typst_cmd, cwd=str(prep_tex.parent), capture_output=True, text=True)
         if typ_res.returncode != 0:
             raise ConversionError(f"Typst compilation failed for '{prep_tex.name}':\n{_format_subprocess_error(typ_res)}")
     finally:
@@ -1540,6 +2470,16 @@ def compile_tex_with_pandoc(
                 tmp_typ.unlink()
             except OSError:
                 pass
+
+    if quality_out is not None:
+        quality_out.append(
+            evaluate_latex_conversion_quality(
+                dropped_tikz=dropped_tikz,
+                final_typ=final_typ_text,
+                pandoc_stderr=pandoc_stderr,
+                output_pdf=output_pdf,
+            )
+        )
 
     if save_md:
         out_md = output_pdf.with_suffix(".md")
@@ -1556,6 +2496,8 @@ def compile_tex_with_pandoc(
             "-o",
             str(out_md),
         ]
+        if LUA_FILTER_PATH.is_file():
+            md_cmd.append(f"--lua-filter={LUA_FILTER_PATH}")
         if bib_files:
             for bib in bib_files:
                 md_cmd.append(f"--bibliography={bib}")
@@ -1661,13 +2603,22 @@ def convert_tex_directory(
     template_path: pathlib.Path,
     save_md: bool,
     root_tex_override: pathlib.Path | None = None,
+    quality_out: list[ConversionQualityReport] | None = None,
 ) -> pathlib.Path | None:
     """Locate root .tex (unless given), preprocess images/bib, and compile via Pandoc + Typst."""
     root_tex = root_tex_override if root_tex_override is not None else find_root_tex(work_dir)
-    prep_tex, resource_dirs, bib_files = prepare_tex_for_pandoc(root_tex, work_dir)
+    stats: dict[str, int] = {}
+    prep_tex, resource_dirs, bib_files = prepare_tex_for_pandoc(root_tex, work_dir, stats=stats)
     try:
         return compile_tex_with_pandoc(
-            prep_tex, output_pdf, template_path, resource_dirs, bib_files, save_md=save_md
+            prep_tex,
+            output_pdf,
+            template_path,
+            resource_dirs,
+            bib_files,
+            save_md=save_md,
+            dropped_tikz=stats.get("dropped_tikz", 0),
+            quality_out=quality_out,
         )
     finally:
         if prep_tex.exists():
@@ -1685,6 +2636,7 @@ def convert_arxiv(
     save_md: bool,
     no_fallback: bool,
     engine: str = "auto",
+    min_quality: float = DEFAULT_MIN_QUALITY,
 ) -> None:
     """Fetch arXiv e-print source, compile via Pandoc + Typst, and fall back to PDF optimization if needed."""
     eprint_url = f"https://arxiv.org/e-print/{arxiv_id}"
@@ -1711,9 +2663,15 @@ def convert_arxiv(
             run_pdf_optimization(payload_path, output_pdf, preset, engine=engine)
             return
 
+        quality_reports: list[ConversionQualityReport] = []
         try:
-            convert_tex_directory(extract_dir, output_pdf, template_path, save_md=save_md)
-            return
+            convert_tex_directory(
+                extract_dir,
+                output_pdf,
+                template_path,
+                save_md=save_md,
+                quality_out=quality_reports,
+            )
         except ConversionError as exc:
             if no_fallback:
                 raise
@@ -1726,6 +2684,26 @@ def convert_arxiv(
             pdf_file = tmp_dir / "paper.pdf"
             download_url(pdf_url, pdf_file)
             run_pdf_optimization(pdf_file, output_pdf, preset, engine=engine)
+            return
+
+        if quality_reports:
+            qr = quality_reports[-1]
+            if qr.needs_fallback(min_quality):
+                if no_fallback:
+                    print(
+                        f"[warning] arXiv {arxiv_id}: {qr.summary()} (threshold {min_quality:.1f}); "
+                        "--no-fallback set, keeping Typst PDF.",
+                        file=sys.stderr,
+                    )
+                else:
+                    print(
+                        f"[notice] arXiv {arxiv_id} LaTeX conversion scored {qr.summary()} "
+                        f"(threshold {min_quality:.1f}); falling back to arXiv PDF + {fallback_label} ({preset})...",
+                        file=sys.stderr,
+                    )
+                    pdf_file = tmp_dir / "paper.pdf"
+                    download_url(pdf_url, pdf_file)
+                    run_pdf_optimization(pdf_file, output_pdf, preset, engine=engine)
 
 
 def convert_one(
@@ -1736,6 +2714,7 @@ def convert_one(
     save_md: bool,
     no_fallback: bool,
     engine: str = "auto",
+    min_quality: float = DEFAULT_MIN_QUALITY,
 ) -> pathlib.Path:
     """Convert a single input argument and return the generated PDF path."""
     kind, src_path, arxiv_info = classify_input(raw_arg)
@@ -1757,12 +2736,21 @@ def convert_one(
         with tempfile.TemporaryDirectory(prefix="kobo-tex-") as tmp_raw:
             tmp_dir = pathlib.Path(tmp_raw)
             eps_cache: dict[pathlib.Path, pathlib.Path] = {}
+            stats: dict[str, int] = {}
+            quality_reports: list[ConversionQualityReport] = []
             prep_tex, resource_dirs, bib_files = prepare_tex_for_pandoc(
-                src_path, tmp_dir, converted_eps_cache=eps_cache
+                src_path, tmp_dir, converted_eps_cache=eps_cache, stats=stats
             )
             try:
                 compile_tex_with_pandoc(
-                    prep_tex, output_pdf, template_path, resource_dirs, bib_files, save_md=save_md
+                    prep_tex,
+                    output_pdf,
+                    template_path,
+                    resource_dirs,
+                    bib_files,
+                    save_md=save_md,
+                    dropped_tikz=stats.get("dropped_tikz", 0),
+                    quality_out=quality_reports,
                 )
             finally:
                 if prep_tex.exists():
@@ -1770,6 +2758,12 @@ def convert_one(
                         prep_tex.unlink()
                     except OSError:
                         pass
+            if quality_reports and quality_reports[-1].needs_fallback(min_quality):
+                print(
+                    f"[warning] {src_path.name}: {quality_reports[-1].summary()}. "
+                    "Consider converting the compiled journal PDF directly for complete diagrams/equations.",
+                    file=sys.stderr,
+                )
         return output_pdf
 
     if kind == "archive":
@@ -1780,7 +2774,20 @@ def convert_one(
             if payload_kind == "pdf":
                 run_pdf_optimization(payload_path, output_pdf, preset, engine=engine)
             else:
-                convert_tex_directory(extract_dir, output_pdf, template_path, save_md=save_md)
+                quality_reports: list[ConversionQualityReport] = []
+                convert_tex_directory(
+                    extract_dir,
+                    output_pdf,
+                    template_path,
+                    save_md=save_md,
+                    quality_out=quality_reports,
+                )
+                if quality_reports and quality_reports[-1].needs_fallback(min_quality):
+                    print(
+                        f"[warning] {src_path.name}: {quality_reports[-1].summary()}. "
+                        "Consider converting the compiled journal PDF directly for complete diagrams/equations.",
+                        file=sys.stderr,
+                    )
         return output_pdf
 
     if kind == "arxiv":
@@ -1794,6 +2801,7 @@ def convert_one(
             save_md=save_md,
             no_fallback=no_fallback,
             engine=engine,
+            min_quality=min_quality,
         )
         return output_pdf
 
@@ -1839,6 +2847,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--no-fallback",
         action="store_true",
         help="Disable automatic fallback to arXiv PDF + k2pdfopt if .tex source is missing or fails",
+    )
+    parser.add_argument(
+        "--min-quality",
+        type=float,
+        default=DEFAULT_MIN_QUALITY,
+        help="Minimum LaTeX->Typst quality score 0-10 before warning/arXiv PDF fallback (default: 8.0; 0 disables)",
     )
     parser.add_argument(
         "--print-outputs",
@@ -1891,6 +2905,7 @@ def main(argv: list[str] | None = None) -> int:
                 save_md=args.save_md,
                 no_fallback=args.no_fallback,
                 engine=args.engine,
+                min_quality=args.min_quality,
             )
             converted.append(out_pdf)
         except ConversionError as exc:

@@ -78,7 +78,8 @@ A lightweight, 100% local/account-free conversion toolkit for **Windows 11** and
 ├── .gitignore                   # Ignores generated PDFs (except sample-test.pdf), temp dumps, and PNGs
 ├── kobo-libra.typ               # Typst header template (geometry, typography, math/table/code rules)
 ├── lib/
-│   ├── paper_converter.py       # Cross-platform Python 3 stdlib core (md, tex/arXiv, EPS->PDF, PDF engine routing)
+│   ├── paper_converter.py       # Cross-platform Python 3 stdlib core (md, tex/arXiv, texmath shims, quality gate)
+│   ├── kobo_latex.lua           # Built-in Pandoc 3.x Lua filter (internal cross-refs, keywords, raw LaTeX cleanup)
 │   └── pdf_cropper.py           # Built-in native vector PDF column-cropper/slicer (pdftoppm + Pillow + Typst)
 ├── convert-to-kobo.sh           # Linux Bash wrapper (PATH setup, --gui feedback, CLI flags)
 ├── install-linux.sh             # User-local Pandoc/Typst installer, CLI symlink & Dolphin Service Menus
@@ -194,8 +195,9 @@ convert-to-kobo --preset landscape "/path/to/journal.pdf"
 # Force engine explicitly (auto | vector | k2pdfopt)
 convert-to-kobo --engine vector --preset reflow "/path/to/journal.pdf"
 
-# Disable automatic arXiv PDF fallback
+# Disable automatic arXiv PDF fallback (or tune Option C quality threshold, default 8.0)
 convert-to-kobo --no-fallback 2301.12345
+convert-to-kobo --min-quality 9.0 2301.12345
 
 # Install/customize/uninstall Dolphin Service Menus & user-local binaries
 ./install-linux.sh --menu-name "Kobo Math PDF"
