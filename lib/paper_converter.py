@@ -54,6 +54,20 @@ INPUT_CMD_RE = re.compile(r"\\(?:input|include)\s*\{([^{}]+)\}")
 THEBIB_RE = re.compile(r"\\begin\{thebibliography\}\s*(?:\{[^{}]*\})?(.*?)\\end\{thebibliography\}", re.DOTALL)
 BIBITEM_RE = re.compile(r"\\bibitem(?:\[([^\]]*)\])?\s*\{([^{}]+)\}")
 CITE_CMD_RE = re.compile(r"\\(?:cite|citep|citet|citealp|citealt|Cite|Citep|Citet)(?:\s*\*)?(?:\[[^\]]*\])?(?:\[[^\]]*\])?\s*\{([^{}]+)\}")
+EQNARRAY_RE = re.compile(r"\\begin\{eqnarray(\*?)\}(.*?)\\end\{eqnarray\1\}", re.DOTALL)
+EQNARRAY_ALIGN_RE = re.compile(r"&\s*([=<>]|\\[A-Za-z]+)\s*&")
+RM_BRACE_RE = re.compile(r"\\rm\s*\{")
+MATH_ENV_RE = re.compile(
+    r"(\\begin\{(?:equation|align|alignat|gather|multline|flalign)\*?\}.*?\\end\{(?:equation|align|alignat|gather|multline|flalign)\*?\})"
+    r"|(\\\[.*?\\\])"
+    r"|(\$\$.*?\$\$)"
+    r"|((?<!\\)\$(?!\$)(?:\\.|[^$\\])+\$)",
+    re.DOTALL,
+)
+LEGACY_BF_RE = re.compile(r"\{\\bf\s+([^{}]+)\}")
+LEGACY_RM_RE = re.compile(r"\{\\rm\s+([^{}]+)\}")
+LEGACY_IT_RE = re.compile(r"\{\\it\s+([^{}]+)\}")
+LEGACY_CAL_RE = re.compile(r"\{\\cal\s+([^{}]+)\}")
 
 NEGATIVE_TEX_NAME_TOKENS = ("supp", "supplement", "appendix", "response", "rebuttal", "slides", "beamer")
 PREFERRED_TEX_NAMES = ("main.tex", "paper.tex", "ms.tex", "article.tex", "manuscript.tex")
@@ -608,6 +622,32 @@ def prepare_tex_for_pandoc(
 
                 content = CITE_CMD_RE.sub(replace_cite, content)
 
+    # Normalize legacy LaTeX 2.09 math constructs that trip up Pandoc's texmath parser:
+    # 1. \begin{eqnarray}...\end{eqnarray} with 3-column &=& alignment -> \begin{align} with &=
+    def _convert_eqnarray(match: re.Match[str]) -> str:
+        star = match.group(1)
+        body = EQNARRAY_ALIGN_RE.sub(r"&\1 ", match.group(2))
+        return f"\\begin{{align{star}}}{body}\\end{{align{star}}}"
+
+    content = EQNARRAY_RE.sub(_convert_eqnarray, content)
+
+    # 2. Inside math spans/environments, upgrade legacy TeX font switches ({\bf x}, {\rm for}, {\it x}, {\cal A})
+    #    and strip \nonumber inside single-line \begin{equation} so Pandoc's texmath parses them cleanly.
+    def _clean_math_span(match: re.Match[str]) -> str:
+        seg = match.group(0)
+        seg = RM_BRACE_RE.sub(r"\\mathrm{", seg)
+        # Iterate twice in case of shallow nesting like {\bf {\rm x}}
+        for _ in range(2):
+            seg = LEGACY_BF_RE.sub(r"\\mathbf{\1}", seg)
+            seg = LEGACY_RM_RE.sub(r"\\mathrm{\1}", seg)
+            seg = LEGACY_IT_RE.sub(r"\\mathit{\1}", seg)
+            seg = LEGACY_CAL_RE.sub(r"\\mathcal{\1}", seg)
+        if seg.startswith("\\begin{equation"):
+            seg = re.sub(r"\\nonumber\b", "", seg)
+        return seg
+
+    content = MATH_ENV_RE.sub(_clean_math_span, content)
+
     prep_tex = tex_dir / "_kobo_prep.tex"
     prep_tex.write_text(content, encoding="utf-8")
     return prep_tex, search_dirs, bib_files
@@ -636,6 +676,92 @@ def compile_markdown_with_pandoc(
     res = subprocess.run(cmd, cwd=str(md_path.parent), capture_output=True, text=True)
     if res.returncode != 0:
         raise ConversionError(f"Failed converting '{md_path}':\n{_format_subprocess_error(res)}")
+
+
+def _postprocess_typst_refs(typ_text: str) -> str:
+    """Enable equation numbering for LaTeX papers and resolve block/dangling Typst @labels."""
+    # 1. Inject `#set math.equation(numbering: "(1)")` right after `#show: doc => conf(..., doc,)`
+    conf_end = re.search(r"#show:\s*doc\s*=>\s*conf\([\s\S]*?\n\)\s*\n", typ_text)
+    if conf_end:
+        insert_pos = conf_end.end()
+        typ_text = (
+            typ_text[:insert_pos]
+            + '#set math.equation(numbering: "(1)")\n'
+            + typ_text[insert_pos:]
+        )
+
+    # 2. Identify non-referenceable #block[...]<lbl> labels (theorems, definitions, lemmas, examples, etc.)
+    # Step pos by `idx + len("#block[")` so nested #block[...] containers are also inspected.
+    block_label_map: dict[str, str] = {}
+    env_num_re = re.compile(
+        r"(?:#strong\[)?(?:Theorem|Lemma|Definition|Proposition|Corollary|Remark|Example|Assumption|Claim|Conjecture)\s+([0-9A-Za-z.\-]+)"
+    )
+
+    pos = 0
+    while True:
+        idx = typ_text.find("#block[", pos)
+        if idx == -1:
+            break
+        depth = 0
+        i = idx + len("#block")
+        end_bracket = -1
+        while i < len(typ_text):
+            ch = typ_text[i]
+            if ch == "\\" and i + 1 < len(typ_text):
+                i += 2
+                continue
+            if ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+                if depth == 0:
+                    end_bracket = i
+                    break
+            i += 1
+        if end_bracket == -1:
+            break
+        after = typ_text[end_bracket + 1 : end_bracket + 120]
+        m_lbl = re.match(r"\s*<([A-Za-z0-9_:\-\.]+)>", after)
+        if m_lbl:
+            lbl = m_lbl.group(1)
+            block_body = typ_text[idx : end_bracket + 1]
+            m_num = env_num_re.search(block_body)
+            block_label_map[lbl] = m_num.group(1) if m_num else lbl
+        pos = idx + len("#block[")
+
+    # 3. Deduplicate repeated <label> definitions in the body (LaTeX warns, Typst hard-errors).
+    body_start = conf_end.end() if conf_end else 0
+    header_part = typ_text[:body_start]
+    body_part = typ_text[body_start:]
+
+    seen_labels: set[str] = set()
+
+    def dedup_label(match: re.Match[str]) -> str:
+        lbl = match.group(1)
+        if lbl in seen_labels:
+            return ""
+        seen_labels.add(lbl)
+        return match.group(0)
+
+    body_part = re.sub(r"<([A-Za-z0-9_:\-\.]+)>", dedup_label, body_part)
+
+    # 4. Collect all defined <label> names in the document (excluding non-referenceable block labels)
+    all_defined_labels = set(re.findall(r"<([A-Za-z0-9_:\-\.]+)>", body_part))
+    referenceable_labels = all_defined_labels - set(block_label_map.keys())
+
+    # 5. Replace block references and any dangling @label references (not preceded by word char, avoiding emails)
+    def replace_ref(match: re.Match[str]) -> str:
+        prefix = match.group(1)
+        lbl = match.group(2)
+        if lbl in block_label_map:
+            return f"{prefix}{block_label_map[lbl]}"
+        if lbl in referenceable_labels:
+            return match.group(0)
+        # Dangling label dropped by Pandoc (e.g. from unparseable legacy math macro)
+        return f"{prefix}[{lbl}]"
+
+    body_part = re.sub(r"(^|[^\w\\])@([A-Za-z0-9_:\-]+)", replace_ref, body_part)
+    return header_part + body_part
 
 
 def compile_tex_with_pandoc(
@@ -677,13 +803,19 @@ def compile_tex_with_pandoc(
         # Clean up Pandoc LaTeX->Typst edge cases:
         # 1. Literal non-breaking tilde before @ref labels
         # 2. Duplicate 'Table @tab:x' / 'Figure @fig:x' since Typst @ref renders the supplement
-        # 3. Trailing backslash before ']' (e.g. from LaTeX \author{... \\}) which escapes ']' in Typst
+        # 3. Trailing Typst line-break backslash (preceded by whitespace) right before ']'
+        # 4. Enable equation numbering for LaTeX papers so @eq:... references work
+        # 5. Resolve non-referenceable #block[...]<lbl> refs (Theorem/Lemma/Definition/etc.)
+        #    and guard any dangling @lbl so Typst never fails on dropped labels
         typ_text = tmp_typ.read_text(encoding="utf-8", errors="ignore")
         typ_text = re.sub(r"~(@[A-Za-z0-9_:\-]+)", r" \1", typ_text)
-        typ_text = re.sub(r"\b(Table|Tables|Figure|Figures|Fig\.|Figs\.|Section|Sections|Eq\.|Equation)\s+(@[A-Za-z0-9_:\-]+)", r"\2", typ_text)
-        # Only neutralize a trailing Typst line-break backslash (preceded by whitespace) right before ']'
-        # so Pandoc's escaped brackets (\] inside math) stay untouched.
+        typ_text = re.sub(
+            r"\b(Table|Tables|Figure|Figures|Fig\.|Figs\.|Section|Sections|Eq\.|Equation)\s+(@[A-Za-z0-9_:\-]+)",
+            r"\2",
+            typ_text,
+        )
         typ_text = re.sub(r"(\s)\\(\])", r"\1\2", typ_text)
+        typ_text = _postprocess_typst_refs(typ_text)
         tmp_typ.write_text(typ_text, encoding="utf-8")
 
         typst_cmd = [

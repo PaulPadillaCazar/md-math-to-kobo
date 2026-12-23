@@ -189,6 +189,40 @@ class TestTexPreprocessing(unittest.TestCase):
             self.assertNotIn("SHOULD_NOT_APPEAR", prep_text)
             self.assertIn("\\textbf{[1]} Ref One.", prep_text)
 
+    def test_legacy_tex_math_and_typst_ref_postprocessing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            work = pathlib.Path(td)
+            root = work / "legacy.tex"
+            root.write_text(
+                "\\documentclass{article}\n"
+                "\\begin{document}\n"
+                "Vector ${\\bf x} \\in \\mathbb{R}^N$.\n"
+                "\\begin{eqnarray}\n"
+                "{\\bf M}({\\bf x}) \\dot{\\bf x} &=& \\nabla \\Phi {\\rm for } x \\label{eq:dyn}\n"
+                "\\end{eqnarray}\n"
+                "\\end{document}\n",
+                encoding="utf-8",
+            )
+            prep, _, _ = pc.prepare_tex_for_pandoc(root, work)
+            prep_text = prep.read_text(encoding="utf-8")
+            self.assertIn("\\mathbf{x}", prep_text)
+            self.assertIn("\\begin{align}", prep_text)
+            self.assertIn("&=", prep_text)
+            self.assertNotIn("&=&", prep_text)
+            self.assertIn("\\mathrm{for }", prep_text)
+
+        sample_typ = (
+            "#show: doc => conf(\n  cols: 1,\n  doc,\n)\n\n"
+            "#block[\n#strong[Theorem 1]. Body.\n] <th:main>\n"
+            "#figure([img], kind: image) <fig:a>\n"
+            "#figure([img2], kind: image) <fig:a>\n"
+            "See Theorem @th:main, @fig:a, and (@eq:missing).\n"
+        )
+        cleaned = pc._postprocess_typst_refs(sample_typ)
+        self.assertIn('#set math.equation(numbering: "(1)")', cleaned)
+        self.assertEqual(cleaned.count("<fig:a>"), 1)
+        self.assertIn("See Theorem 1, @fig:a, and ([eq:missing]).", cleaned)
+
 
 class TestK2pdfoptAndFallback(unittest.TestCase):
     def test_k2pdfopt_preset_commands(self) -> None:
